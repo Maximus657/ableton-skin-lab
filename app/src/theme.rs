@@ -416,7 +416,7 @@ mod tests {
         let copy = dir.join("base.ask");
         std::fs::write(&copy, "old").unwrap();
         std::fs::write(dir.join(BASE_NAME), "new").unwrap();
-        assert_eq!(base_from(&[dir.clone()], &copy).as_deref(), Some("new"));
+        assert_eq!(base_from(std::slice::from_ref(&dir), &copy).as_deref(), Some("new"));
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "new");
         let _ = std::fs::remove_dir_all(dir);
     }

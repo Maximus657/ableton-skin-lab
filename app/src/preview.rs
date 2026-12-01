@@ -3,6 +3,7 @@
 
 use crate::config::{self, Colors, Skin, Snapshot};
 use crate::engine::{gpu::Gpu, scene::Scene};
+use crate::lang::t;
 use crate::theme;
 use std::collections::{BTreeMap, HashMap};
 
@@ -20,7 +21,7 @@ impl Preview {
     pub fn set_frame(&mut self, snap: Snapshot, bgra: &[u8]) -> Result<(), String> {
         let [w, h] = snap.size;
         if bgra.len() != (w * h * 4) as usize {
-            return Err("снимок Live повреждён".into());
+            return Err(t("снимок Live повреждён", "Live snapshot is damaged").into());
         }
         self.gpu.set_frame(w, h, bgra).map_err(|e| e.to_string())?;
         self.snap = Some(snap);
@@ -56,14 +57,14 @@ impl Preview {
 
     /// RGBA, `scale` times smaller than the frame.
     pub fn render(&mut self, scale: f32) -> Result<image::RgbaImage, String> {
-        let snap = self.snap.as_ref().ok_or("нет снимка Live")?;
+        let snap = self.snap.as_ref().ok_or(t("нет снимка Live", "no snapshot of Live"))?;
         let zones = &snap.zones;
         let draws = self.scene.draws((snap.size[0], snap.size[1]), snap.key, |id| {
             zones.get(id).map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32])
         });
         let p = self.scene.combine_params(snap.key);
         let (w, h, px) = self.gpu.preview(&draws, &p, scale).map_err(|e| e.to_string())?;
-        image::RgbaImage::from_raw(w, h, px).ok_or_else(|| "пустой кадр".into())
+        image::RgbaImage::from_raw(w, h, px).ok_or_else(|| t("пустой кадр", "empty frame").into())
     }
 }
 
@@ -174,9 +175,9 @@ pub fn retheme(bgra: &mut [u8], from_key: [u8; 3], from: Option<&Colors>, to: &C
 /// (or the stand-in), or over a screenshot of Live's client area taken in a theme with panel
 /// colour `key`, repainted into the skin's own theme as Live will show it.
 pub fn cli(args: &[String]) -> Result<(), String> {
-    let out = args.first().ok_or("нужен путь для картинки")?;
-    let cfg: config::Config = config::load(&config::config_path());
-    let skin = cfg.active_skin().cloned().ok_or("нет скинов")?;
+    let out = args.first().ok_or(t("нужен путь для картинки", "output picture path is required"))?;
+    let cfg: config::Config = config::load_checked(&config::config_path()).map_err(|e| e.to_string())?;
+    let skin = cfg.active_skin().cloned().ok_or(t("нет скинов", "no skins"))?;
     let mut pv = Preview::new()?;
     pv.set_skin(&skin);
     let (mut snap, mut px) = match (args.get(1), args.get(2)) {

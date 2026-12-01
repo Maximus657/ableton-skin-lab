@@ -168,7 +168,7 @@ impl Scene {
                 p.panels = panels;
                 p.backdrop = backdrop;
                 let clip = [r[0].round() as i32, r[1].round() as i32, (r[0] + r[2]).round() as i32, (r[1] + r[3]).round() as i32];
-                Some(Draw { p, srv: pic.srv.clone(), clip })
+                Some(Draw { p, srv: pic.srv.clone(), pic_id: pic.id, clip })
             })
             .collect()
     }

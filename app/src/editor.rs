@@ -477,13 +477,20 @@ impl Editor {
     fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>, updated: bool) -> Editor {
         setup_style(&cc.egui_ctx);
         let loaded = config::load_checked::<Config>(&config::config_path());
-        let unreadable = loaded.is_err();
-        let mut cfg = loaded.unwrap_or_default();
-        let saved = config::fnv(&serde_json::to_vec(&cfg).unwrap_or_default());
+        let (mut cfg, load_err) = match loaded {
+            Ok(cfg) => (cfg, None),
+            Err(e) => (Config::default(), Some(e)),
+        };
+        let io_err = matches!(load_err, Some(config::LoadError::Io(_)));
+        let mut saved = config::fnv(&serde_json::to_vec(&cfg).unwrap_or_default());
         if cfg.skins.is_empty() {
             cfg.skins.push(Skin::default());
         }
         cfg.active = cfg.active.min(cfg.skins.len() - 1);
+        if io_err {
+            // do not overwrite a config.json that merely failed to open
+            saved = config::fnv(&serde_json::to_vec(&cfg).unwrap_or_default());
+        }
         let colors = Pal::of(cfg.skins[cfg.active].wanted());
         palette::wear(&cc.egui_ctx, colors, shot.is_none());
         let (jobs, job_rx) = channel();
@@ -549,11 +556,17 @@ impl Editor {
             if !in_build_dir() {
                 e.check_update(false);
             }
-            if unreadable {
-                e.toast(t(
-                    "Настройки не прочитались, начинаю с чистых. Старый файл лежит рядом: config.bad.json",
-                    "The settings could not be read, so this is a fresh start. The old file is kept next to them: config.bad.json",
-                ));
+            match load_err {
+                Some(config::LoadError::Parse(_)) => {
+                    e.toast(t(
+                        "Настройки не прочитались, начинаю с чистых. Старый файл лежит рядом: config.bad.json",
+                        "The settings could not be read, so this is a fresh start. The old file is kept next to them: config.bad.json",
+                    ));
+                }
+                Some(config::LoadError::Io(err)) => {
+                    e.toast(format!("{}: {err}", t("Не получилось открыть настройки", "Could not open the settings")));
+                }
+                None => {}
             }
         }
         e
@@ -984,18 +997,19 @@ impl Editor {
         // settings changed elsewhere (the tray menu)
         let m = mtime(&config::config_path());
         if m != self.cfg_mtime && self.save_due.is_none() {
-            self.cfg_mtime = m;
-            let mut cfg: Config = config::load(&config::config_path());
-            if !cfg.skins.is_empty() && cfg != self.cfg {
-                cfg.active = cfg.active.min(cfg.skins.len() - 1);
-                if cfg.active != self.cfg.active {
-                    self.sel = None;
-                }
-                self.cfg = cfg;
-                self.saved = self.cfg_hash();
-                self.saved_sig = theme_sig(&self.skin().colors);
-                if self.sel.is_some_and(|i| i >= self.skin().layers.len()) {
-                    self.sel = None;
+            if let Ok(mut cfg) = config::load_checked::<Config>(&config::config_path()) {
+                self.cfg_mtime = m;
+                if !cfg.skins.is_empty() && cfg != self.cfg {
+                    cfg.active = cfg.active.min(cfg.skins.len() - 1);
+                    if cfg.active != self.cfg.active {
+                        self.sel = None;
+                    }
+                    self.cfg = cfg;
+                    self.saved = self.cfg_hash();
+                    self.saved_sig = theme_sig(&self.skin().colors);
+                    if self.sel.is_some_and(|i| i >= self.skin().layers.len()) {
+                        self.sel = None;
+                    }
                 }
             }
         }
@@ -1007,7 +1021,9 @@ impl Editor {
             self.engine_on = config::engine_running();
             self.live_open = live::find().is_some();
             self.autostart = config::autostart();
-            self.problem = config::load::<config::State>(&config::state_path()).problem;
+            if let Ok(state) = config::load_checked::<config::State>(&config::state_path()) {
+                self.problem = state.problem;
+            }
             if self.pv.as_ref().is_ok_and(|p| p.lost()) {
                 // a lost graphics device never comes back: a new preview on a new one
                 log!("preview: graphics device lost");

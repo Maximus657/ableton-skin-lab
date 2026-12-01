@@ -3,6 +3,7 @@
 //! premultiplied-alpha overlay in a DirectComposition swap chain on our window, or (preview) an
 //! opaque picture of what the screen will show, read back to the CPU.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::core::{s, Error, Interface, Result, PCSTR};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Foundation::{HMODULE, HWND, RECT};
@@ -15,6 +16,8 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
 
 pub const MAX_PANELS: usize = 6;
+
+static NEXT_PIC_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Mirrors `cbuffer Params` in shader.hlsl.
 #[repr(C)]
@@ -38,6 +41,7 @@ impl Params {
 }
 
 pub struct Pic {
+    pub id: u64,
     pub srv: ID3D11ShaderResourceView,
     pub w: u32,
     pub h: u32,
@@ -50,6 +54,7 @@ pub struct Pic {
 pub struct Draw {
     pub p: Params,
     pub srv: ID3D11ShaderResourceView,
+    pub pic_id: u64,
     /// the panel it is cut to: left, top, right, bottom in frame pixels
     pub clip: [i32; 4],
 }
@@ -352,7 +357,7 @@ impl Gpu {
         let mut bytes = [w.to_le_bytes(), h.to_le_bytes()].concat();
         for d in draws {
             bytes.extend_from_slice(d.p.bytes());
-            bytes.extend_from_slice(&(d.srv.as_raw() as usize).to_le_bytes());
+            bytes.extend_from_slice(&d.pic_id.to_le_bytes());
             d.clip.iter().for_each(|v| bytes.extend_from_slice(&v.to_le_bytes()));
         }
         let key = crate::config::fnv(&bytes);
@@ -515,7 +520,7 @@ impl Gpu {
             self.device.CreateShaderResourceView(&t, None, Some(&mut srv))?;
             let srv = srv.expect("picture view");
             self.ctx.GenerateMips(&srv);
-            Ok(Pic { srv, w, h, mips: 32 - w.max(h).leading_zeros(), paper: 1.0 })
+            Ok(Pic { id: NEXT_PIC_ID.fetch_add(1, Relaxed), srv, w, h, mips: 32 - w.max(h).leading_zeros(), paper: 1.0 })
         }
     }
 }

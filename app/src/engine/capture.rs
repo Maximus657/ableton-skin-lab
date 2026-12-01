@@ -47,7 +47,9 @@ impl Capture {
     pub fn take(&mut self, gpu: &mut Gpu) -> Option<(u32, u32)> {
         let mut newest = None;
         while let Ok(f) = self.pool.TryGetNextFrame() {
-            newest = Some(f);
+            if let Some(old) = newest.replace(f) {
+                let _ = old.Close();
+            }
         }
         let frame = newest?;
         let cs = frame.ContentSize().ok()?;

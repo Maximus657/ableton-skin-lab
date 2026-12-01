@@ -265,18 +265,52 @@ pub fn pictures_dir() -> PathBuf {
     d
 }
 
+#[derive(Debug)]
+pub enum LoadError {
+    Io(std::io::Error),
+    Parse(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Io(e) => write!(f, "{e}"),
+            LoadError::Parse(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+fn is_transient(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
 /// The file's contents (the defaults when there is no file), or `Err` when the file is there but
-/// cannot be understood. Such a file is kept as `<name>.bad.json`: the next save would otherwise
-/// be the end of everything in it.
-pub fn load_checked<T: DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
-    let Ok(bytes) = std::fs::read(path) else { return Ok(T::default()) };
+/// cannot be read or understood. A file that will not parse is kept as `<name>.bad.json`: the next
+/// save would otherwise be the end of everything in it.
+pub fn load_checked<T: DeserializeOwned + Default>(path: &Path) -> Result<T, LoadError> {
+    let mut bytes = None;
+    for attempt in 0..5 {
+        match std::fs::read(path) {
+            Ok(b) => {
+                bytes = Some(b);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+            Err(e) if attempt < 4 && is_transient(&e) => std::thread::sleep(std::time::Duration::from_millis(15)),
+            Err(e) => {
+                log(&format!("{} could not be read ({e})", path.display()));
+                return Err(LoadError::Io(e));
+            }
+        }
+    }
+    let bytes = bytes.expect("read loop exited without result");
     serde_json::from_slice(&bytes).map_err(|e| {
         let kept = path.with_extension("bad.json");
         if !bytes.iter().all(u8::is_ascii_whitespace) {
             let _ = std::fs::write(&kept, &bytes);
         }
         log(&format!("{} is unreadable ({e}), kept as {}", path.display(), kept.display()));
-        e.to_string()
+        LoadError::Parse(e.to_string())
     })
 }
 
@@ -286,9 +320,19 @@ pub fn load<T: DeserializeOwned + Default>(path: &Path) -> T {
 
 /// Write-then-rename, so a reader never sees half a file.
 pub fn save<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
-    std::fs::rename(&tmp, path)
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 4 && is_transient(&e) => std::thread::sleep(std::time::Duration::from_millis(15)),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+    }
+    unreachable!()
 }
 
 pub fn fnv(bytes: &[u8]) -> u64 {
@@ -327,7 +371,7 @@ pub fn new_skin_from_picture(name: &str, src: &Path) -> Result<(), String> {
     layer.picture = pic;
     skin.layers.push(layer);
 
-    let mut cfg: Config = load(&config_path());
+    let mut cfg: Config = load_checked(&config_path()).map_err(|e| e.to_string())?;
     match cfg.skins.iter().position(|s| s.name == name) {
         Some(i) => {
             cfg.skins[i] = skin;
@@ -424,7 +468,7 @@ pub fn spawn(exe: &Path, args: &[&str]) {
         .spawn()
         .is_ok();
     if !ok {
-        let _ = std::process::Command::new(&exe).args(args).creation_flags(DETACHED_PROCESS).spawn();
+        let _ = std::process::Command::new(exe).args(args).creation_flags(DETACHED_PROCESS).spawn();
     }
 }
 
@@ -499,10 +543,31 @@ mod tests {
         let path = std::env::temp_dir().join(format!("skinlab-test-{}.json", std::process::id()));
         let written = br#"{"skins":[{"name":"mine","layers":[{"fit":"Tile"}]}]}"#;
         std::fs::write(&path, written).unwrap();
-        assert!(load_checked::<Config>(&path).is_err());
+        assert!(matches!(load_checked::<Config>(&path), Err(LoadError::Parse(_))));
         let kept = path.with_extension("bad.json");
         assert_eq!(std::fs::read(&kept).unwrap(), written);
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(kept);
+    }
+
+    /// An I/O error reading config.json must not look like a missing file and must not touch bad.json.
+    #[test]
+    fn io_errors_are_not_treated_as_missing_settings() {
+        let path = std::env::temp_dir().join(format!("skinlab-test-dir-{}.json", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(matches!(load_checked::<Config>(&path), Err(LoadError::Io(_))));
+        assert!(!path.with_extension("bad.json").exists());
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn save_roundtrip_leaves_no_temp_file() {
+        let path = std::env::temp_dir().join(format!("skinlab-test-save-{}.json", std::process::id()));
+        let cfg = Config { enabled: false, active: 0, skins: vec![Skin::new("Test")], lang: "en".into() };
+        save(&path, &cfg).unwrap();
+        assert!(!path.with_extension(format!("{}.tmp", std::process::id())).exists());
+        assert_eq!(load_checked::<Config>(&path).unwrap(), cfg);
+        let _ = std::fs::remove_file(path);
     }
 }

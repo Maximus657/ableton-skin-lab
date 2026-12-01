@@ -358,7 +358,10 @@ impl Engine {
     }
 
     fn reload(&mut self) {
-        self.cfg = config::load(&config::config_path());
+        match config::load_checked::<Config>(&config::config_path()) {
+            Ok(cfg) => self.cfg = cfg,
+            Err(_) => return,
+        }
         lang::set(&self.cfg.lang);
         self.prepare();
         log!(
@@ -498,6 +501,8 @@ impl Engine {
             sizes_logged: (0, 0, 0, 0),
         });
         self.failures = 0;
+        self.next_apply = Instant::now();
+        self.want_since = None;
         MOVED.store(true, Relaxed);
     }
 
@@ -652,7 +657,7 @@ impl Engine {
     /// the skin is switched off).
     fn manage_theme(&mut self) {
         let Some(a) = self.live.as_mut() else { return };
-        if self.applying.is_some() || Instant::now() < self.next_apply || !a.ui_ready || a.since.elapsed() < Duration::from_secs(2) {
+        if self.applying.is_some() || !a.ui_ready || a.since.elapsed() < Duration::from_secs(2) {
             return;
         }
         let Some(dir) = live::themes_dir(&a.win.exe) else { return };
@@ -662,8 +667,10 @@ impl Engine {
         let hash = want.as_ref().map(|t| t.hash).unwrap_or(0);
         if self.want_since.map(|(h, _)| h) != Some(hash) {
             self.want_since = Some((hash, Instant::now()));
+            self.failures = 0;
+            self.next_apply = Instant::now();
         }
-        if self.want_since.is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(1500)) {
+        if Instant::now() < self.next_apply || self.want_since.is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(1500)) {
             return;
         }
         match want {
@@ -874,7 +881,7 @@ fn overlay_window() -> windows::core::Result<HWND> {
         let ok = made.is_ok();
         let _ = tx.send(made.map(|h| h.0 as isize));
         let mut msg = MSG::default();
-        while ok && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while ok && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             DispatchMessageW(&msg);
         }
     });

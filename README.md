@@ -75,7 +75,7 @@ Nothing is injected into Live, and none of its files change apart from those two
 - Tested on Windows 11 with Ableton Live 12.4 Suite in English. On older Windows 10 builds, Windows may draw a thin yellow frame around Live while the skin is on.
 - Settings, copies of your pictures and a log are in `%APPDATA%\SkinLab`. The pictures are copied there, so a skin survives the originals being moved.
 - A recording or screenshot of the whole screen shows the pictures; capturing only Live's window does not.
-- To uninstall: untick **Skin on** (Live gets its own theme back), choose **Exit** in the tray menu, untick **Start with Windows**, then delete the exe and `%APPDATA%\SkinLab`.
+- To uninstall: untick **Skin on** (Live gets its own theme back), untick **Start with Windows**, choose **Exit** in the tray menu, then delete the exe and `%APPDATA%\SkinLab`.
 
 <details>
 <summary><b>Command line</b></summary>
