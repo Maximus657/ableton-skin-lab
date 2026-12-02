@@ -12,7 +12,9 @@ Cloudflare Worker (`ableton-skin-lab-workshop`) backed by **D1** (catalogue, dow
 | `GET` | `/api/skins?q=&sort=new\|popular\|liked&limit=50&offset=0` | Approved skins catalogue |
 | `GET` | `/files/preview/<id>` | Approved skin preview image (cached) |
 | `GET` | `/files/skin/<id>.skinlab` | Approved `.skinlab` archive (increments download counter) |
-| `POST` | `/api/upload` | Multipart upload -> `pending` + Telegram review photo with buttons |
+| `POST` | `/api/upload` | Multipart upload -> `pending` + returns per-skin `owner_token` + Telegram review photo |
+| `POST` | `/api/skin/edit` | Author edit of name/description/tags (`{ skin_id, owner_token, name, description, tags }`) |
+| `POST` | `/api/skin/delete` | Author deletion of own skin (`{ skin_id, owner_token }`) from D1 + R2 |
 | `POST` | `/api/report` | Report an approved skin (`{ skin_id, reason }`) -> Telegram notification |
 | `POST` | `/api/tg/webhook` | Telegram Bot webhook (verified with `TG_WEBHOOK_SECRET`, restricted strictly to `TG_ADMIN_ID`) |
 

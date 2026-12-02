@@ -12,6 +12,8 @@ const MAX_PACKAGE_BYTES = 12 * 1024 * 1024;
 const MAX_PREVIEW_BYTES = 2 * 1024 * 1024;
 const MAX_MULTIPART_BYTES = 15 * 1024 * 1024;
 const UPLOAD_LIMIT_PER_HOUR = 5;
+const EDIT_LIMIT_PER_HOUR = 30;
+const DELETE_LIMIT_PER_HOUR = 20;
 const REPORT_LIMIT_PER_HOUR = 10;
 const PING_LIMIT_PER_HOUR = 30;
 const LIKE_LIMIT_PER_HOUR = 120;
@@ -40,6 +42,10 @@ function randomId(bytes = 6) {
 async function sha256Hex(buffer) {
   const digest = await crypto.subtle.digest("SHA-256", buffer);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256HexStr(text) {
+  return sha256Hex(new TextEncoder().encode(String(text ?? "")));
 }
 
 async function timingSafeEqualStr(a, b) {
@@ -503,7 +509,8 @@ async function handlePing(request, env) {
   )
     .bind(installId, now, now, version, lang)
     .run();
-  return json({ ok: true });
+  const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM skins WHERE status = 'approved'").first();
+  return json({ ok: true, approved: row?.n ?? 0 });
 }
 
 async function handleLike(request, env) {
@@ -694,6 +701,8 @@ async function handleUpload(request, env) {
   }
 
   const id = randomId(6);
+  const ownerToken = randomId(32);
+  const ownerTokenHash = await sha256HexStr(ownerToken);
   const packageKey = `skins/${id}.skinlab`;
   const previewKey = `previews/${id}.${imgInfo.ext}`;
   const packageSha256 = await sha256Hex(pkgBuf);
@@ -716,14 +725,15 @@ async function handleUpload(request, env) {
     package_key: packageKey,
     package_size: pkgBytes.byteLength,
     package_sha256: packageSha256,
+    owner_token_hash: ownerTokenHash,
     status: "pending",
     created_at: createdAt,
   };
 
   try {
     await env.DB.prepare(
-      `INSERT INTO skins (id, name, author, description, tags, colors_json, preview_key, preview_type, package_key, package_size, package_sha256, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+      `INSERT INTO skins (id, name, author, description, tags, colors_json, preview_key, preview_type, package_key, package_size, package_sha256, owner_token_hash, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
     )
       .bind(
         skin.id,
@@ -737,6 +747,7 @@ async function handleUpload(request, env) {
         skin.package_key,
         skin.package_size,
         skin.package_sha256,
+        skin.owner_token_hash,
         skin.created_at
       )
       .run();
@@ -751,7 +762,117 @@ async function handleUpload(request, env) {
   }
 
   console.log(JSON.stringify({ event: "skin_uploaded", id, name, author, size: skin.package_size, tgNotified: Boolean(tgMsgId) }));
-  return json({ ok: true, id, status: "pending" }, 201);
+  return json({ ok: true, id, status: "pending", owner_token: ownerToken }, 201);
+}
+
+async function verifySkinOwner(env, skinId, ownerToken) {
+  if (!skinId || !/^[a-f0-9]{32,128}$/.test(ownerToken)) {
+    return { error: json({ error: "Invalid parameters" }, 400) };
+  }
+  const skin = await env.DB.prepare(
+    "SELECT id, name, author, description, tags, owner_token_hash, status FROM skins WHERE id = ?"
+  )
+    .bind(skinId)
+    .first();
+  if (!skin) return { error: json({ error: "Skin not found" }, 404) };
+  if (!skin.owner_token_hash) return { error: json({ error: "Forbidden" }, 403) };
+  const gotHash = await sha256HexStr(ownerToken);
+  if (!(await timingSafeEqualStr(gotHash, skin.owner_token_hash))) {
+    return { error: json({ error: "Forbidden" }, 403) };
+  }
+  return { skin };
+}
+
+async function handleAuthorEdit(request, env, ctx) {
+  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+  if (!(await checkRateLimit(env, `edit:${ip}`, EDIT_LIMIT_PER_HOUR))) {
+    return json({ error: "Too many edits, try again later" }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "Invalid JSON" }, 400);
+  }
+  const skinId = cleanText(body?.skin_id, 32);
+  const ownerToken = String(body?.owner_token ?? "").trim().toLowerCase();
+  const name = cleanText(body?.name, 60);
+  const description = cleanText(body?.description, 300);
+  const tags = cleanText(body?.tags, 120);
+  if (!name) return json({ error: "Skin name is required" }, 400);
+
+  const auth = await verifySkinOwner(env, skinId, ownerToken);
+  if (auth.error) return auth.error;
+  const { skin } = auth;
+
+  await env.DB.prepare("UPDATE skins SET name = ?, description = ?, tags = ? WHERE id = ?")
+    .bind(name, description, tags, skin.id)
+    .run();
+
+  const adminId = String(env.TG_ADMIN_ID ?? "").trim();
+  if (adminId) {
+    const lines = [
+      "✏️ <b>Автор отредактировал скин</b>",
+      "",
+      `<b>ID:</b> <code>${escapeHtml(skin.id)}</code> · от ${escapeHtml(skin.author)}`,
+      `<b>Название:</b> ${escapeHtml(name)}`,
+    ];
+    if (description) lines.push(`<b>Описание:</b> ${escapeHtml(description)}`);
+    if (tags) lines.push(`<b>Теги:</b> ${escapeHtml(tags)}`);
+    ctx.waitUntil(
+      tgCall(env, "sendMessage", {
+        chat_id: adminId,
+        parse_mode: "HTML",
+        text: lines.join("\n"),
+        reply_markup: {
+          inline_keyboard: [
+            [
+              { text: "👁 Превью", callback_data: `view:${skin.id}` },
+              { text: "🗑 Удалить скин", callback_data: `askdel:${skin.id}` },
+            ],
+          ],
+        },
+      }).catch(() => {})
+    );
+  }
+
+  console.log(JSON.stringify({ event: "skin_edited", id: skin.id, author: skin.author }));
+  return json({ ok: true, skin: { id: skin.id, name, description, tags } });
+}
+
+async function handleAuthorDelete(request, env, ctx) {
+  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+  if (!(await checkRateLimit(env, `delete:${ip}`, DELETE_LIMIT_PER_HOUR))) {
+    return json({ error: "Too many delete requests, try again later" }, 429);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ error: "Invalid JSON" }, 400);
+  }
+  const skinId = cleanText(body?.skin_id, 32);
+  const ownerToken = String(body?.owner_token ?? "").trim().toLowerCase();
+
+  const auth = await verifySkinOwner(env, skinId, ownerToken);
+  if (auth.error) return auth.error;
+  const { skin } = auth;
+
+  await deleteSkinEverywhere(env, skin.id);
+
+  const adminId = String(env.TG_ADMIN_ID ?? "").trim();
+  if (adminId) {
+    ctx.waitUntil(
+      tgCall(env, "sendMessage", {
+        chat_id: adminId,
+        parse_mode: "HTML",
+        text: `🗑 <b>Автор удалил свой скин</b>\n\n<b>${escapeHtml(skin.name)}</b> (от ${escapeHtml(skin.author)}, <code>${escapeHtml(skin.id)}</code>)`,
+      }).catch(() => {})
+    );
+  }
+
+  console.log(JSON.stringify({ event: "skin_deleted_by_author", id: skin.id, author: skin.author }));
+  return json({ ok: true });
 }
 
 async function handleReport(request, env) {
@@ -1042,6 +1163,12 @@ export default {
       }
       if (request.method === "POST" && path === "/api/upload") {
         return await handleUpload(request, env);
+      }
+      if (request.method === "POST" && path === "/api/skin/edit") {
+        return await handleAuthorEdit(request, env, ctx);
+      }
+      if (request.method === "POST" && path === "/api/skin/delete") {
+        return await handleAuthorDelete(request, env, ctx);
       }
       if (request.method === "POST" && path === "/api/report") {
         return await handleReport(request, env);

@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS skins (
   status TEXT NOT NULL DEFAULT 'pending',
   downloads INTEGER NOT NULL DEFAULT 0,
   likes INTEGER NOT NULL DEFAULT 0,
+  owner_token_hash TEXT NOT NULL DEFAULT '',
   tg_message_id INTEGER,
   created_at INTEGER NOT NULL,
   approved_at INTEGER

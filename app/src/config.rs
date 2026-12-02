@@ -200,11 +200,21 @@ pub struct Config {
     pub author: String,
     /// Workshop skin IDs saved to favourites / liked
     pub favorites: Vec<String>,
+    /// Per-skin secret owner tokens returned on Workshop upload (skin_id -> token)
+    pub owned_skins: BTreeMap<String, String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: true, active: 0, skins: Vec::new(), lang: String::new(), author: String::new(), favorites: Vec::new() }
+        Config {
+            enabled: true,
+            active: 0,
+            skins: Vec::new(),
+            lang: String::new(),
+            author: String::new(),
+            favorites: Vec::new(),
+            owned_skins: BTreeMap::new(),
+        }
     }
 }
 
@@ -602,7 +612,15 @@ mod tests {
     #[test]
     fn save_roundtrip_leaves_no_temp_file() {
         let path = std::env::temp_dir().join(format!("skinlab-test-save-{}.json", std::process::id()));
-        let cfg = Config { enabled: false, active: 0, skins: vec![Skin::new("Test")], lang: "en".into(), author: String::new(), favorites: Vec::new() };
+        let cfg = Config {
+            enabled: false,
+            active: 0,
+            skins: vec![Skin::new("Test")],
+            lang: "en".into(),
+            author: String::new(),
+            favorites: Vec::new(),
+            owned_skins: BTreeMap::from([("abc123".into(), "deadbeef".into())]),
+        };
         save(&path, &cfg).unwrap();
         assert!(!path.with_extension(format!("{}.tmp", std::process::id())).exists());
         assert_eq!(load_checked::<Config>(&path).unwrap(), cfg);

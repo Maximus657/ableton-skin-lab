@@ -62,16 +62,18 @@ struct ListResponse {
     skins: Vec<WorkshopSkin>,
 }
 
-/// Sends an anonymous install/active ping once on editor startup (random install_id, app version, UI lang).
-pub fn ping(lang: &str) {
+/// Sends an anonymous install/active ping once on editor startup and returns the live approved skin count.
+pub fn ping(lang: &str) -> Option<u64> {
     let body = serde_json::json!({
         "install_id": config::install_id(),
         "version": update::VERSION,
         "lang": lang,
     });
-    let Ok(bytes) = serde_json::to_vec(&body) else { return };
+    let bytes = serde_json::to_vec(&body).ok()?;
     let url = format!("{}/api/ping", base_url());
-    let _ = request("POST", &url, Some("application/json"), Some(&bytes), 8_000);
+    let resp = request("POST", &url, Some("application/json"), Some(&bytes), 8_000).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&resp).ok()?;
+    v["approved"].as_u64()
 }
 
 pub fn fetch_list(query: &str, sort: Sort) -> Result<Vec<WorkshopSkin>, String> {
@@ -125,7 +127,7 @@ pub fn upload_skin(
     colors: &[[u8; 3]],
     package_bytes: &[u8],
     preview_jpeg: &[u8],
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let colors_json = serde_json::to_string(colors).unwrap_or_else(|_| "[]".into());
     let (content_type, body) = build_multipart(
         &[
@@ -143,7 +145,47 @@ pub fn upload_skin(
     let url = format!("{}/api/upload", base_url());
     let resp = request("POST", &url, Some(&content_type), Some(&body), 60_000)?;
     let v: serde_json::Value = serde_json::from_slice(&resp).map_err(|e| e.to_string())?;
-    Ok(v["id"].as_str().unwrap_or_default().to_string())
+    Ok((
+        v["id"].as_str().unwrap_or_default().to_string(),
+        v["owner_token"].as_str().unwrap_or_default().to_string(),
+    ))
+}
+
+pub fn edit_skin(
+    skin_id: &str,
+    owner_token: &str,
+    name: &str,
+    description: &str,
+    tags: &str,
+) -> Result<(String, String, String), String> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "skin_id": skin_id,
+        "owner_token": owner_token,
+        "name": name,
+        "description": description,
+        "tags": tags,
+    }))
+    .map_err(|e| e.to_string())?;
+    let url = format!("{}/api/skin/edit", base_url());
+    let resp = request("POST", &url, Some("application/json"), Some(&body), 15_000)?;
+    let v: serde_json::Value = serde_json::from_slice(&resp).map_err(|e| e.to_string())?;
+    let s = &v["skin"];
+    Ok((
+        s["name"].as_str().unwrap_or(name).to_string(),
+        s["description"].as_str().unwrap_or(description).to_string(),
+        s["tags"].as_str().unwrap_or(tags).to_string(),
+    ))
+}
+
+pub fn delete_skin(skin_id: &str, owner_token: &str) -> Result<(), String> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "skin_id": skin_id,
+        "owner_token": owner_token,
+    }))
+    .map_err(|e| e.to_string())?;
+    let url = format!("{}/api/skin/delete", base_url());
+    let _ = request("POST", &url, Some("application/json"), Some(&body), 15_000)?;
+    Ok(())
 }
 
 pub fn set_like(skin_id: &str, like: bool) -> Result<u64, String> {
