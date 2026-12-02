@@ -11,10 +11,12 @@ mod engine;
 mod icon;
 mod lang;
 mod live;
+mod package;
 mod palette;
 mod preview;
 mod theme;
 mod update;
+mod workshop;
 
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 

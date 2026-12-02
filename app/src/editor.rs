@@ -4,17 +4,18 @@
 
 use crate::config::{self, Colors, Config, Fit, Layer, Skin, Snapshot, APP_NAME, ZONES};
 use crate::engine::scene;
+use crate::lang::{self, t};
 use crate::palette::{self, pal, Fade, Glow, Pal};
 use crate::preview::{self, theme_sig, Preview};
-use crate::lang::{self, t};
 use crate::update::{self, Release};
-use crate::{live, log, theme};
+use crate::workshop::{self, WorkshopSkin};
+use crate::{live, log, package, theme};
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, ColorImage, CornerRadius, CursorIcon, Event, FontData, FontDefinitions,
     FontFamily, FontId, Id, Key, LayerId, Layout, Margin, Modifiers, MouseWheelUnit, Pos2, Rect, RichText, Sense,
     Slider, Stroke, StrokeKind, TextStyle, TextureHandle, TextureOptions, UiBuilder,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -266,6 +267,94 @@ fn notes_text(notes: &str) -> String {
     lines.join("\n").trim().to_string()
 }
 
+enum WsMsg {
+    List(u64, Result<Vec<WorkshopSkin>, String>),
+    Preview(String, Option<(ColorImage, Vec<[f32; 3]>)>),
+    Installed(String, Result<Skin, String>),
+    Liked(String, Result<u64, String>),
+    Uploaded(Result<String, String>),
+    Reported(Result<(), String>),
+}
+
+struct ShareDraft {
+    name: String,
+    author: String,
+    description: String,
+    tags: String,
+    submitting: bool,
+    error: Option<String>,
+}
+
+struct ReportDraft {
+    skin_id: String,
+    skin_name: String,
+    reason: String,
+    submitting: bool,
+    error: Option<String>,
+}
+
+enum WsPreview {
+    Loading,
+    Failed,
+    Ready(TextureHandle, Vec<[f32; 3]>),
+}
+
+struct WorkshopUi {
+    open: bool,
+    query: String,
+    search_due: Option<Instant>,
+    sort: workshop::Sort,
+    only_favorites: bool,
+    items: Vec<WorkshopSkin>,
+    /// top tags discovered from the unfiltered catalogue
+    quick_tags: Vec<String>,
+    selected: Option<String>,
+    scroll_top: bool,
+    loading: bool,
+    error: Option<String>,
+    req_id: u64,
+    loaded_once: bool,
+    previews: HashMap<String, WsPreview>,
+    preview_inflight: usize,
+    installing: Option<String>,
+    installed_ids: HashSet<String>,
+    zoom: Option<WorkshopSkin>,
+    share: Option<ShareDraft>,
+    report: Option<ReportDraft>,
+    tx: Sender<WsMsg>,
+    rx: Receiver<WsMsg>,
+}
+
+impl WorkshopUi {
+    fn new() -> WorkshopUi {
+        let (tx, rx) = channel();
+        WorkshopUi {
+            open: false,
+            query: String::new(),
+            search_due: None,
+            sort: workshop::Sort::New,
+            only_favorites: false,
+            items: Vec::new(),
+            quick_tags: Vec::new(),
+            selected: None,
+            scroll_top: false,
+            loading: false,
+            error: None,
+            req_id: 0,
+            loaded_once: false,
+            previews: HashMap::new(),
+            preview_inflight: 0,
+            installing: None,
+            installed_ids: HashSet::new(),
+            zoom: None,
+            share: None,
+            report: None,
+            tx,
+            rx,
+        }
+    }
+}
+
 struct Editor {
     cfg: Config,
     /// the selected picture: index into the active skin's layers
@@ -277,6 +366,7 @@ struct Editor {
     gens: u64,
     skin_hash: u64,
     tex: Option<TextureHandle>,
+    last_preview: Option<image::RgbaImage>,
     rendered: u64,
     /// where the preview was drawn (screen points) and its points per frame pixel
     stage: Option<(Rect, f32)>,
@@ -309,6 +399,7 @@ struct Editor {
     /// the window's own colours on their way to the skin's
     fade: Fade,
     glow: Option<Glow>,
+    editor_glow: Option<Vec<[f32; 3]>>,
     /// a newer version, once a check found one
     release: Option<Release>,
     update_open: bool,
@@ -316,6 +407,7 @@ struct Editor {
     update_error: Option<String>,
     update_tx: Sender<UpdMsg>,
     update_rx: Receiver<UpdMsg>,
+    ws: WorkshopUi,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -351,12 +443,46 @@ fn is_picture(p: &Path) -> bool {
     p.extension().map(|e| e.to_string_lossy().to_lowercase()).is_some_and(|e| EXTS.contains(&e.as_str()))
 }
 
+fn is_skinlab(p: &Path) -> bool {
+    p.extension().map(|e| e.to_string_lossy().to_lowercase()).is_some_and(|e| e == package::EXT)
+}
+
 fn pick_files() -> Vec<PathBuf> {
     rfd::FileDialog::new().set_title(t("Картинки для скина", "Pictures for the skin")).add_filter(t("Картинки", "Pictures"), &EXTS).pick_files().unwrap_or_default()
 }
 
 fn pick_file() -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(t("Другая картинка", "Another picture")).add_filter(t("Картинки", "Pictures"), &EXTS).pick_file()
+}
+
+fn pick_skinlab_import() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(t("Импорт скина (.skinlab)", "Import skin (.skinlab)"))
+        .add_filter("Ableton Skin Lab", &[package::EXT])
+        .pick_file()
+}
+
+fn pick_skinlab_export(skin_name: &str) -> Option<PathBuf> {
+    let safe: String = skin_name
+        .trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let base = if safe.trim().is_empty() { "skin" } else { safe.trim() };
+    rfd::FileDialog::new()
+        .set_title(t("Экспорт скина (.skinlab)", "Export skin (.skinlab)"))
+        .set_file_name(format!("{base}.{}", package::EXT))
+        .add_filter("Ableton Skin Lab", &[package::EXT])
+        .save_file()
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} {}", bytes as f64 / (1024.0 * 1024.0), t("МБ", "MB"))
+    } else {
+        format!("{} {}", (bytes / 1024).max(1), t("КБ", "KB"))
+    }
 }
 
 fn inside(r: [f32; 4], p: Pos2) -> bool {
@@ -437,6 +563,169 @@ fn strip(painter: &egui::Painter, r: Rect, stops: &[Color32]) {
     painter.add(m);
 }
 
+/// A vertical gradient between `top` and `bottom`.
+fn v_strip(painter: &egui::Painter, r: Rect, top: Color32, bottom: Color32) {
+    let mut m = egui::Mesh::default();
+    m.colored_vertex(r.left_top(), top);
+    m.colored_vertex(r.right_top(), top);
+    m.colored_vertex(r.left_bottom(), bottom);
+    m.colored_vertex(r.right_bottom(), bottom);
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    painter.add(m);
+}
+
+fn paint_rounded_image(ui: &egui::Ui, rect: Rect, tex: &TextureHandle, uv: Rect, radius: CornerRadius) {
+    egui::Image::new((tex.id(), rect.size())).uv(uv).corner_radius(radius).paint_at(ui, rect);
+}
+
+/// Bottom dark scrim that respects rounded bottom card corners with zero seam or corner bleed.
+fn paint_bottom_scrim(painter: &egui::Painter, rect: Rect, radius: u8, fade_h: f32, max_alpha: u8) {
+    let r = (radius as f32).min(rect.height() * 0.5);
+    let fade_top = (rect.bottom() - fade_h).max(rect.top());
+    let join_y = (rect.bottom() - r).max(fade_top);
+    let mid_alpha = (max_alpha as f32 * 0.86) as u8;
+    let fade_mid = fade_top + (join_y - fade_top) * 0.58;
+    let c0 = Color32::from_rgba_unmultiplied(11, 9, 19, 0);
+    let cm = Color32::from_rgba_unmultiplied(11, 9, 19, mid_alpha);
+    let cb = Color32::from_rgba_unmultiplied(11, 9, 19, max_alpha);
+    if fade_mid > fade_top {
+        v_strip(painter, Rect::from_min_max(pos2(rect.left(), fade_top), pos2(rect.right(), fade_mid)), c0, cm);
+    }
+    if join_y > fade_mid {
+        v_strip(painter, Rect::from_min_max(pos2(rect.left(), fade_mid), pos2(rect.right(), join_y)), cm, cb);
+    }
+    if r > 0.0 {
+        painter.rect_filled(
+            Rect::from_min_max(pos2(rect.left(), join_y), rect.right_bottom()),
+            CornerRadius { nw: 0, ne: 0, sw: radius, se: radius },
+            cb,
+        );
+    }
+}
+
+/// Subtle top darkening fade for floating top pills inside a rounded full-bleed card.
+fn paint_top_scrim(painter: &egui::Painter, rect: Rect, radius: u8, fade_h: f32, max_alpha: u8) {
+    let r = (radius as f32).min(rect.height() * 0.5);
+    let join_y = (rect.top() + r).min(rect.bottom());
+    let fade_bot = (rect.top() + fade_h).min(rect.bottom());
+    let ct = Color32::from_rgba_unmultiplied(11, 9, 19, max_alpha);
+    let c0 = Color32::from_rgba_unmultiplied(11, 9, 19, 0);
+    if r > 0.0 {
+        painter.rect_filled(
+            Rect::from_min_max(rect.left_top(), pos2(rect.right(), join_y)),
+            CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 },
+            ct,
+        );
+    }
+    if fade_bot > join_y {
+        v_strip(painter, Rect::from_min_max(pos2(rect.left(), join_y), pos2(rect.right(), fade_bot)), ct, c0);
+    }
+}
+
+/// Seamless joined horizontal color-palette ribbon with rounded outer ends.
+fn paint_color_ribbon(painter: &egui::Painter, rect: Rect, colors: &[[u8; 3]]) {
+    let n = colors.len().min(6);
+    if n == 0 {
+        return;
+    }
+    let rad = (rect.height() * 0.5).round().clamp(3.0, 6.0) as u8;
+    for (i, rgb) in colors.iter().take(n).enumerate() {
+        let x0 = rect.left() + rect.width() * i as f32 / n as f32;
+        let x1 = rect.left() + rect.width() * (i + 1) as f32 / n as f32;
+        let seg = Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom()));
+        let cr = match (i == 0, i + 1 == n) {
+            (true, true) => CornerRadius::same(rad),
+            (true, false) => CornerRadius { nw: rad, sw: rad, ne: 0, se: 0 },
+            (false, true) => CornerRadius { nw: 0, sw: 0, ne: rad, se: rad },
+            (false, false) => CornerRadius::ZERO,
+        };
+        painter.rect_filled(seg, cr, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    }
+    painter.rect_stroke(rect, CornerRadius::same(rad), Stroke::new(1.0, Color32::from_white_alpha(36)), StrokeKind::Inside);
+}
+
+#[derive(Default)]
+struct BentoActions {
+    select: Option<(String, bool)>,
+    install: Option<WorkshopSkin>,
+    toggle_like: Option<String>,
+    report: Option<(String, String)>,
+    zoom: Option<WorkshopSkin>,
+    tag_click: Option<String>,
+    fetch_previews: Vec<(String, String)>,
+}
+
+const HEART_COLOR: Color32 = Color32::from_rgb(255, 110, 152);
+
+/// Borderless editorial nav tab with a glowing bottom underline when active.
+fn bento_tab(ui: &mut egui::Ui, label: &str, active: bool, rose: bool, p: Pal) -> egui::Response {
+    let text_color = if active {
+        if rose { HEART_COLOR } else { Color32::WHITE }
+    } else if rose {
+        HEART_COLOR.gamma_multiply(0.82)
+    } else {
+        p.weak
+    };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.5), text_color);
+    let size = vec2(galley.size().x + 4.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let final_color = if !active && resp.hovered() {
+        if rose { HEART_COLOR } else { p.title }
+    } else {
+        text_color
+    };
+    let draw_galley = if final_color == text_color {
+        galley
+    } else {
+        ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(13.5), final_color)
+    };
+    let text_pos = pos2(rect.left() + 2.0, rect.center().y - draw_galley.size().y * 0.5 - 1.0);
+    ui.painter().galley(text_pos, draw_galley, final_color);
+    if active {
+        let ul = Rect::from_min_max(pos2(rect.left() + 1.0, rect.bottom() - 2.5), pos2(rect.right() - 1.0, rect.bottom()));
+        if rose {
+            ui.painter().rect_filled(ul, 1.5, HEART_COLOR);
+        } else {
+            strip(ui.painter(), ul, &[p.accent, p.accent2]);
+        }
+    }
+    resp
+}
+
+fn workshop_skin_colors(s: &WorkshopSkin) -> Colors {
+    let a1 = s.colors.first().copied().unwrap_or([160, 120, 255]);
+    let a2 = s.colors.get(1).copied().unwrap_or(a1);
+    let (_, c1, h1) = theme::to_lch(a1);
+    let mono = c1 < 0.035;
+    Colors {
+        hue: if mono { 0.0 } else { h1.to_degrees().rem_euclid(360.0) as f32 },
+        tint: if mono { 0.0 } else { (0.014 + c1 * 0.14).min(0.035) as f32 },
+        accent1: a1,
+        accent2: a2,
+        depth: if mono { 0.45 } else { 0.08 },
+        manual: true,
+        ..Colors::default()
+    }
+}
+
+fn collect_top_tags(items: &[WorkshopSkin]) -> Vec<String> {
+    let mut counts: HashMap<String, (usize, String)> = HashMap::new();
+    for item in items {
+        for raw in item.tags.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let key = raw.to_lowercase();
+            let entry = counts.entry(key).or_insert_with(|| (0, raw.to_string()));
+            entry.0 += 1;
+        }
+    }
+    let mut pairs: Vec<(usize, String)> = counts.into_values().collect();
+    pairs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    pairs.into_iter().take(8).map(|(_, tag)| tag).collect()
+}
+
 fn icon(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, tip: &str) -> egui::Response {
     ui.add(egui::Button::new(text).frame(false).min_size(vec2(24.0, 24.0))).on_hover_text(tip)
 }
@@ -508,6 +797,7 @@ impl Editor {
             gens: 0,
             skin_hash: 0,
             tex: None,
+            last_preview: None,
             rendered: 0,
             stage: None,
             jobs,
@@ -536,17 +826,26 @@ impl Editor {
             frames: 0,
             fade: Fade::new(colors),
             glow: None,
+            editor_glow: None,
             release: None,
             update_open: false,
             update: Upd::Idle,
             update_error: None,
             update_tx,
             update_rx,
+            ws: WorkshopUi::new(),
         };
         e.saved_sig = theme_sig(&e.skin().colors);
         e.load_frame();
         if let Some(i) = std::env::var("SKINLAB_SHOT_SEL").ok().and_then(|s| s.parse::<usize>().ok()) {
             e.select(i);
+        }
+        if e.shot.is_some() {
+            match std::env::var("SKINLAB_SHOT_VIEW").ok().as_deref() {
+                Some("workshop") => e.open_workshop(&cc.egui_ctx),
+                Some("share") => e.open_share(),
+                _ => {}
+            }
         }
         if e.shot.is_none() {
             e.ask_snapshot();
@@ -555,6 +854,8 @@ impl Editor {
             }
             if !in_build_dir() {
                 e.check_update(false);
+                let lang_code = if lang::english() { "en" } else { "ru" };
+                std::thread::spawn(move || workshop::ping(lang_code));
             }
             match load_err {
                 Some(config::LoadError::Parse(_)) => {
@@ -699,10 +1000,14 @@ impl Editor {
                     None => self.tex = Some(ctx.load_texture("preview", ci, TextureOptions::LINEAR)),
                 }
                 let cells = palette::glow_of(&img);
-                match &mut self.glow {
-                    Some(g) => g.want = cells,
-                    None => self.glow = Some(Glow::new(ctx, cells)),
+                self.editor_glow = Some(cells.clone());
+                if !self.ws.open {
+                    match &mut self.glow {
+                        Some(g) => g.want = cells,
+                        None => self.glow = Some(Glow::new(ctx, cells)),
+                    }
                 }
+                self.last_preview = Some(img);
             }
             Err(e) => log!("preview: {e}"),
         }
@@ -1156,27 +1461,375 @@ impl Editor {
         if files.is_empty() {
             return;
         }
-        let at = self.cursor_in_window(ctx).and_then(|p| {
-            let (img, k) = self.stage?;
-            img.contains(p).then(|| pos2((p.x - img.min.x) / k, (p.y - img.min.y) / k))
-        });
-        let zone = at.and_then(|q| self.zone_at(q)).unwrap_or_else(|| self.zone.clone());
+        let packages: Vec<&PathBuf> = files.iter().filter(|f| is_skinlab(f)).collect();
         let pictures: Vec<&PathBuf> = files.iter().filter(|f| is_picture(f)).collect();
-        if pictures.is_empty() {
-            self.toast(t("Это не картинка: подойдут PNG, JPG, WebP, BMP и GIF", "Not a picture: PNG, JPG, WebP, BMP and GIF will do"));
+        if packages.is_empty() && pictures.is_empty() {
+            self.toast(t(
+                "Подойдут картинки (PNG, JPG, WebP, BMP, GIF) или файл скина .skinlab",
+                "Drop pictures (PNG, JPG, WebP, BMP, GIF) or a .skinlab skin file",
+            ));
+            return;
         }
-        for f in pictures {
-            self.add_picture(f, &zone);
+        for f in packages {
+            self.import_skin_path(f);
+        }
+        if !pictures.is_empty() {
+            let at = self.cursor_in_window(ctx).and_then(|p| {
+                let (img, k) = self.stage?;
+                img.contains(p).then(|| pos2((p.x - img.min.x) / k, (p.y - img.min.y) / k))
+            });
+            let zone = at.and_then(|q| self.zone_at(q)).unwrap_or_else(|| self.zone.clone());
+            for f in pictures {
+                self.add_picture(f, &zone);
+            }
+        }
+    }
+
+    // ---- .skinlab packages & Workshop ----
+
+    fn install_skin(&mut self, mut skin: Skin) -> String {
+        let name = self.unique_name(&skin.name);
+        skin.name = name.clone();
+        skin.draft = None;
+        self.cfg.skins.push(skin);
+        self.cfg.active = self.cfg.skins.len() - 1;
+        self.sel = None;
+        self.drag = None;
+        name
+    }
+
+    fn current_preview_image(&mut self) -> Option<image::RgbaImage> {
+        if let Some(img) = &self.last_preview {
+            return Some(img.clone());
+        }
+        self.pv.as_mut().ok().and_then(|pv| pv.render(2.0).ok())
+    }
+
+    fn export_current_skin(&mut self) {
+        let skin = self.skin().clone();
+        let Some(path) = pick_skinlab_export(&skin.name) else { return };
+        let preview = self.current_preview_image().and_then(|img| package::encode_preview_jpeg(&img).ok());
+        match package::export_file(&path, &skin, preview.as_deref()) {
+            Ok(()) => self.toast(format!("{} {}", t("Скин сохранён:", "Skin exported:"), path.display())),
+            Err(e) => self.toast(format!("{}: {e}", t("Не получилось сохранить скин", "Could not export skin"))),
+        }
+    }
+
+    fn import_skin_path(&mut self, path: &Path) {
+        match package::import_file(path) {
+            Ok(skin) => {
+                let name = self.install_skin(skin);
+                self.toast(format!("{} «{name}»", t("Импортирован скин", "Imported skin")));
+            }
+            Err(e) => self.toast(format!("{}: {e}", t("Не получилось импортировать скин", "Could not import skin"))),
+        }
+    }
+
+    fn import_skin_dialog(&mut self) {
+        if let Some(path) = pick_skinlab_import() {
+            self.import_skin_path(&path);
+        }
+    }
+
+    fn open_workshop(&mut self, ctx: &egui::Context) {
+        self.ws.open = true;
+        if !self.ws.loaded_once && !self.ws.loading {
+            self.refresh_workshop(ctx);
+        }
+    }
+
+    fn refresh_workshop(&mut self, ctx: &egui::Context) {
+        self.ws.req_id += 1;
+        let req_id = self.ws.req_id;
+        self.ws.loading = true;
+        self.ws.error = None;
+        let query = self.ws.query.clone();
+        let sort = self.ws.sort;
+        let tx = self.ws.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = workshop::fetch_list(&query, sort);
+            let _ = tx.send(WsMsg::List(req_id, res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_workshop_skin(&mut self, ctx: &egui::Context, item: WorkshopSkin) {
+        if self.ws.installing.is_some() {
+            return;
+        }
+        let id = item.id.clone();
+        self.ws.installing = Some(id.clone());
+        let tx = self.ws.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = workshop::download_skin(&item).and_then(|bytes| package::import_bytes(&bytes));
+            let _ = tx.send(WsMsg::Installed(id, res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_share(&mut self) {
+        self.ws.share = Some(ShareDraft {
+            name: self.skin().name.clone(),
+            author: self.cfg.author.clone(),
+            description: String::new(),
+            tags: String::new(),
+            submitting: false,
+            error: None,
+        });
+    }
+
+    fn submit_share(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.ws.share.as_mut() else { return };
+        let name = draft.name.trim().to_string();
+        let author = draft.author.trim().to_string();
+        let description = draft.description.trim().to_string();
+        let tags = draft.tags.trim().to_string();
+        if name.is_empty() {
+            draft.error = Some(t("Укажи название скина", "Enter a skin name").into());
+            return;
+        }
+        if author.is_empty() {
+            draft.error = Some(t("Укажи ник автора", "Enter an author name").into());
+            return;
+        }
+        draft.submitting = true;
+        draft.error = None;
+        self.cfg.author = author.clone();
+
+        let mut skin = self.skin().clone();
+        skin.name = name.clone();
+        let wanted = skin.wanted();
+        let colors: Vec<[u8; 3]> = if !wanted.palette.is_empty() {
+            wanted.palette.iter().take(7).map(|(rgb, _)| *rgb).collect()
+        } else {
+            vec![wanted.accent1, wanted.accent2]
+        };
+        let preview_img = self.current_preview_image();
+        let tx = self.ws.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = (|| -> Result<String, String> {
+                let img = preview_img.ok_or_else(|| t("Превью ещё не готово, подожди секунду", "Preview is not ready yet, wait a moment").to_string())?;
+                let preview_jpeg = package::encode_preview_jpeg(&img)?;
+                let pkg = package::export_bytes(&skin, Some(&preview_jpeg))?;
+                workshop::upload_skin(&name, &author, &description, &tags, &colors, &pkg, &preview_jpeg)
+            })();
+            let _ = tx.send(WsMsg::Uploaded(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn submit_report(&mut self, ctx: &egui::Context) {
+        let Some(rep) = self.ws.report.as_mut() else { return };
+        let reason = rep.reason.trim().to_string();
+        if reason.is_empty() {
+            rep.error = Some(t("Опиши причину жалобы", "Please describe the reason").into());
+            return;
+        }
+        rep.submitting = true;
+        rep.error = None;
+        let skin_id = rep.skin_id.clone();
+        let tx = self.ws.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = workshop::report_skin(&skin_id, &reason);
+            let _ = tx.send(WsMsg::Reported(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn ensure_workshop_preview(&mut self, ctx: &egui::Context, id: &str, url: &str) {
+        if self.ws.previews.contains_key(id) || self.ws.preview_inflight >= 4 {
+            return;
+        }
+        self.ws.previews.insert(id.to_string(), WsPreview::Loading);
+        self.ws.preview_inflight += 1;
+        let id = id.to_string();
+        let url = url.to_string();
+        let tx = self.ws.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let decoded = workshop::fetch_preview(&id, &url).ok().and_then(|bytes| {
+                let img = image::load_from_memory(&bytes).ok()?;
+                let small = img.thumbnail(960, 540).to_rgba8();
+                let glow = palette::glow_of(&small);
+                let ci = ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw());
+                Some((ci, glow))
+            });
+            let _ = tx.send(WsMsg::Preview(id, decoded));
+            ctx.request_repaint();
+        });
+    }
+
+    fn is_favorite(&self, id: &str) -> bool {
+        self.cfg.favorites.iter().any(|x| x == id)
+    }
+
+    fn toggle_favorite(&mut self, ctx: &egui::Context, id: &str) {
+        let now_liked = if let Some(pos) = self.cfg.favorites.iter().position(|x| x == id) {
+            self.cfg.favorites.remove(pos);
+            false
+        } else {
+            self.cfg.favorites.push(id.to_string());
+            true
+        };
+        if let Some(item) = self.ws.items.iter_mut().find(|s| s.id == id) {
+            if now_liked {
+                item.likes = item.likes.saturating_add(1);
+            } else {
+                item.likes = item.likes.saturating_sub(1);
+            }
+        }
+        let skin_id = id.to_string();
+        let tx = self.ws.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = workshop::set_like(&skin_id, now_liked);
+            let _ = tx.send(WsMsg::Liked(skin_id, res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn selected_ws_skin(&self) -> Option<&WorkshopSkin> {
+        let mut iter = self.ws.items.iter().filter(|s| !self.ws.only_favorites || self.is_favorite(&s.id));
+        if let Some(id) = self.ws.selected.as_deref() {
+            if let Some(found) = self.ws.items.iter().find(|s| s.id == id && (!self.ws.only_favorites || self.is_favorite(&s.id))) {
+                return Some(found);
+            }
+        }
+        iter.next()
+    }
+
+    fn ws_preview_tex(&self, id: &str) -> Option<&TextureHandle> {
+        match self.ws.previews.get(id) {
+            Some(WsPreview::Ready(tex, _)) => Some(tex),
+            _ => None,
+        }
+    }
+
+    fn receive_workshop(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.ws.rx.try_recv() {
+            match msg {
+                WsMsg::List(req_id, res) => {
+                    if req_id != self.ws.req_id {
+                        continue;
+                    }
+                    self.ws.loading = false;
+                    self.ws.loaded_once = true;
+                    match res {
+                        Ok(items) => {
+                            if self.ws.query.trim().is_empty() {
+                                self.ws.quick_tags = collect_top_tags(&items);
+                            }
+                            self.ws.items = items;
+                            if self.ws.selected.as_deref().is_none_or(|id| !self.ws.items.iter().any(|s| s.id == id)) {
+                                self.ws.selected = self.ws.items.first().map(|s| s.id.clone());
+                            }
+                            self.ws.error = None;
+                        }
+                        Err(e) => self.ws.error = Some(e),
+                    }
+                }
+                WsMsg::Preview(id, decoded) => {
+                    self.ws.preview_inflight = self.ws.preview_inflight.saturating_sub(1);
+                    let entry = match decoded {
+                        Some((ci, glow)) => WsPreview::Ready(ctx.load_texture(format!("ws:{id}"), ci, TextureOptions::LINEAR), glow),
+                        None => WsPreview::Failed,
+                    };
+                    self.ws.previews.insert(id, entry);
+                }
+                WsMsg::Installed(id, res) => {
+                    self.ws.installing = None;
+                    match res {
+                        Ok(skin) => {
+                            let name = self.install_skin(skin);
+                            self.ws.installed_ids.insert(id);
+                            self.ws.open = false;
+                            self.toast(format!("{} «{name}»", t("Установлен скин из Мастерской:", "Installed skin from Workshop:")));
+                        }
+                        Err(e) => self.toast(format!("{}: {e}", t("Не получилось установить скин", "Could not install skin"))),
+                    }
+                }
+                WsMsg::Liked(id, Ok(likes)) => {
+                    if let Some(item) = self.ws.items.iter_mut().find(|s| s.id == id) {
+                        item.likes = likes;
+                    }
+                }
+                WsMsg::Liked(_, Err(_)) => {}
+                WsMsg::Uploaded(res) => match res {
+                    Ok(_) => {
+                        self.ws.share = None;
+                        self.toast(t(
+                            "Скин отправлен на проверку модератору — появится в Мастерской после одобрения!",
+                            "Skin submitted for review — it will appear in the Workshop once approved!",
+                        ));
+                    }
+                    Err(e) => {
+                        if let Some(draft) = self.ws.share.as_mut() {
+                            draft.submitting = false;
+                            draft.error = Some(e);
+                        }
+                    }
+                },
+                WsMsg::Reported(res) => match res {
+                    Ok(()) => {
+                        self.ws.report = None;
+                        self.toast(t("Жалоба отправлена модератору", "Report sent to the moderator"));
+                    }
+                    Err(e) => {
+                        if let Some(rep) = self.ws.report.as_mut() {
+                            rep.submitting = false;
+                            rep.error = Some(e);
+                        }
+                    }
+                },
+            }
+        }
+        if let Some(due) = self.ws.search_due {
+            let now = Instant::now();
+            if now >= due {
+                self.ws.search_due = None;
+                self.refresh_workshop(ctx);
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
         }
     }
 
     // ---- the window ----
 
-    /// The window's colours follow the skin's, and so what the skin is trying out.
+    /// The window's colours follow the active skin (or the selected Workshop skin while browsing).
     fn follow_colors(&mut self, ctx: &egui::Context) {
-        if let Some(p) = self.fade.step(Pal::of(self.skin().wanted()), self.fade_dt(ctx)) {
+        let target_pal = if self.ws.open {
+            if let Some(s) = self.selected_ws_skin() {
+                Pal::of(&workshop_skin_colors(s))
+            } else {
+                Pal::of(self.skin().wanted())
+            }
+        } else {
+            Pal::of(self.skin().wanted())
+        };
+        if let Some(p) = self.fade.step(target_pal, self.fade_dt(ctx)) {
             palette::wear(ctx, p, self.shot.is_none());
             ctx.request_repaint();
+        }
+        let wanted_glow = if self.ws.open {
+            self.selected_ws_skin()
+                .and_then(|s| match self.ws.previews.get(&s.id) {
+                    Some(WsPreview::Ready(_, g)) => Some(g.clone()),
+                    _ => None,
+                })
+                .or_else(|| self.editor_glow.clone())
+        } else {
+            self.editor_glow.clone()
+        };
+        if let Some(cells) = wanted_glow {
+            match &mut self.glow {
+                Some(g) => g.want = cells,
+                None => self.glow = Some(Glow::new(ctx, cells)),
+            }
         }
     }
 
@@ -1211,34 +1864,120 @@ impl Editor {
                         self.update_open = true;
                     }
                 }
-                ui.add_space(18.0);
-                let mut active = self.cfg.active;
-                egui::ComboBox::from_id_salt("skin")
-                    .selected_text(RichText::new(self.skin().name.as_str()).strong())
-                    .width(230.0)
-                    .show_ui(ui, |ui| {
-                        for (i, s) in self.cfg.skins.iter().enumerate() {
-                            ui.selectable_value(&mut active, i, s.name.as_str());
-                        }
+                ui.add_space(12.0);
+                // Segmented mode switcher: Editor | Workshop
+                egui::Frame::new()
+                    .fill(p.deep)
+                    .stroke(Stroke::new(1.0, p.line))
+                    .corner_radius(8.0)
+                    .inner_margin(Margin::same(3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let ed_active = !self.ws.open;
+                            let ed_btn = egui::Button::new(
+                                RichText::new(t("Редактор", "Editor"))
+                                    .strong()
+                                    .color(if ed_active { p.on_fill } else { p.weak }),
+                            )
+                            .fill(if ed_active { p.fill } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(6.0)
+                            .min_size(vec2(0.0, 24.0));
+                            if ui.add(ed_btn).clicked() {
+                                self.ws.open = false;
+                            }
+                            let ws_active = self.ws.open;
+                            let ws_btn = egui::Button::new(
+                                RichText::new(t("✦ Мастерская", "✦ Workshop"))
+                                    .strong()
+                                    .color(if ws_active { p.on_fill } else { p.accent }),
+                            )
+                            .fill(if ws_active { p.fill } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(6.0)
+                            .min_size(vec2(0.0, 24.0));
+                            if ui.add(ws_btn).on_hover_text(t("Скачать чужие скины или поделиться своим", "Browse community skins or share yours")).clicked() {
+                                self.open_workshop(ctx);
+                            }
+                        });
                     });
-                if active != self.cfg.active {
-                    self.cfg.active = active;
-                    self.sel = None;
-                    self.drag = None;
-                }
-                if ui.button(t("+ Новый", "+ New")).on_hover_text(t("Пустой скин", "An empty skin")).clicked() {
-                    self.dialog = Some(Dialog::New(String::new()));
-                    self.focus_dialog = true;
-                }
-                if ui.button(t("Копия", "Copy")).on_hover_text(t("Копия этого скина — попробовать вариант", "A copy of this skin, to try a variation")).clicked() {
-                    self.copy_skin();
-                }
-                if ui.button(t("Переименовать", "Rename")).clicked() {
-                    self.dialog = Some(Dialog::Rename(self.skin().name.clone()));
-                    self.focus_dialog = true;
-                }
-                if ui.add_enabled(self.cfg.skins.len() > 1, egui::Button::new(t("Удалить", "Delete"))).clicked() {
-                    self.dialog = Some(Dialog::Delete);
+
+                if !self.ws.open {
+                    ui.add_space(10.0);
+                    let mut active = self.cfg.active;
+                    egui::ComboBox::from_id_salt("skin")
+                        .selected_text(RichText::new(self.skin().name.as_str()).strong())
+                        .width(185.0)
+                        .show_ui(ui, |ui| {
+                            for (i, s) in self.cfg.skins.iter().enumerate() {
+                                ui.selectable_value(&mut active, i, s.name.as_str());
+                            }
+                        });
+                    if active != self.cfg.active {
+                        self.cfg.active = active;
+                        self.sel = None;
+                        self.drag = None;
+                    }
+                    if ui.button(t("+ Новый", "+ New")).on_hover_text(t("Пустой скин", "An empty skin")).clicked() {
+                        self.dialog = Some(Dialog::New(String::new()));
+                        self.focus_dialog = true;
+                    }
+                    let mut do_copy = false;
+                    let mut do_rename = false;
+                    let mut do_delete = false;
+                    let mut do_share = false;
+                    let mut do_export = false;
+                    let mut do_import = false;
+                    let can_delete = self.cfg.skins.len() > 1;
+                    ui.menu_button("⋯", |ui| {
+                        if ui.button(t("Копия скина", "Duplicate skin")).clicked() {
+                            do_copy = true;
+                            ui.close_menu();
+                        }
+                        if ui.button(t("Переименовать…", "Rename…")).clicked() {
+                            do_rename = true;
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(can_delete, egui::Button::new(t("Удалить скин…", "Delete skin…"))).clicked() {
+                            do_delete = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button(t("⬆ Поделиться в Мастерской…", "⬆ Share to Workshop…")).clicked() {
+                            do_share = true;
+                            ui.close_menu();
+                        }
+                        if ui.button(t("Экспорт .skinlab…", "Export .skinlab…")).clicked() {
+                            do_export = true;
+                            ui.close_menu();
+                        }
+                        if ui.button(t("Импорт .skinlab…", "Import .skinlab…")).clicked() {
+                            do_import = true;
+                            ui.close_menu();
+                        }
+                    })
+                    .response
+                    .on_hover_text(t("Действия со скином, экспорт и публикация", "Skin actions, export and sharing"));
+                    if do_copy {
+                        self.copy_skin();
+                    }
+                    if do_rename {
+                        self.dialog = Some(Dialog::Rename(self.skin().name.clone()));
+                        self.focus_dialog = true;
+                    }
+                    if do_delete {
+                        self.dialog = Some(Dialog::Delete);
+                    }
+                    if do_share {
+                        self.open_share();
+                    }
+                    if do_export {
+                        self.export_current_skin();
+                    }
+                    if do_import {
+                        self.import_skin_dialog();
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     // right to left: EN, then RU
@@ -2002,8 +2741,1037 @@ impl Editor {
         }
     }
 
+    fn workshop_view(&mut self, ctx: &egui::Context) {
+        const HEART: Color32 = Color32::from_rgb(255, 110, 152);
+        let p = pal();
+        let mut act = BentoActions::default();
+        let mut do_refresh = false;
+        let mut do_share = false;
+        let mut do_import = false;
+
+        let fav_count = self.ws.items.iter().filter(|s| self.is_favorite(&s.id)).count();
+        let visible_items: Vec<WorkshopSkin> = self
+            .ws
+            .items
+            .iter()
+            .filter(|s| !self.ws.only_favorites || self.is_favorite(&s.id))
+            .cloned()
+            .collect();
+
+        let hero_item = self
+            .ws
+            .selected
+            .as_deref()
+            .and_then(|id| visible_items.iter().find(|s| s.id == id))
+            .or_else(|| visible_items.first())
+            .cloned();
+
+        // Discover top-downloaded & top-liked badges dynamically across visible items
+        let top_dl_id = visible_items
+            .iter()
+            .filter(|s| s.downloads > 0)
+            .max_by_key(|s| s.downloads)
+            .map(|s| s.id.clone());
+        let top_like_id = visible_items
+            .iter()
+            .filter(|s| s.likes > 0 && top_dl_id.as_deref() != Some(s.id.as_str()))
+            .max_by_key(|s| s.likes)
+            .map(|s| s.id.clone());
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.stage.gamma_multiply(palette::STAGE_ALPHA)).inner_margin(Margin { left: 22, right: 22, top: 14, bottom: 12 }))
+            .show(ctx, |ui| {
+                // Single sleek floating top control row: search + borderless underline tabs + right CTAs
+                ui.horizontal(|ui| {
+                    egui::Frame::new()
+                        .fill(p.deep.gamma_multiply(0.92))
+                        .stroke(Stroke::new(1.0, Color32::from_white_alpha(24)))
+                        .corner_radius(10.0)
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let edit = ui.add(
+                                    egui::TextEdit::singleline(&mut self.ws.query)
+                                        .frame(false)
+                                        .hint_text(t("Поиск скинов и тегов…", "Search skins and tags…"))
+                                        .desired_width(226.0),
+                                );
+                                if edit.changed() {
+                                    self.ws.search_due = Some(Instant::now() + Duration::from_millis(260));
+                                }
+                                if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    self.ws.search_due = None;
+                                    do_refresh = true;
+                                }
+                                if !self.ws.query.is_empty() && icon(ui, "✕", t("Очистить", "Clear")).clicked() {
+                                    self.ws.query.clear();
+                                    self.ws.search_due = None;
+                                    do_refresh = true;
+                                }
+                            });
+                        });
+
+                    ui.add_space(16.0);
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    for (sort, label) in [
+                        (workshop::Sort::New, t("Новые", "Newest")),
+                        (workshop::Sort::Popular, t("Популярные", "Popular")),
+                        (workshop::Sort::Liked, t("Топ ♥", "Top ♥")),
+                    ] {
+                        let on = !self.ws.only_favorites && self.ws.sort == sort;
+                        let r = bento_tab(ui, label, on, false, p);
+                        if r.clicked() {
+                            let need_fetch = self.ws.sort != sort;
+                            self.ws.only_favorites = false;
+                            self.ws.sort = sort;
+                            if need_fetch {
+                                do_refresh = true;
+                            }
+                        }
+                    }
+
+                    let fav_label = if fav_count > 0 {
+                        format!("♥ {} {fav_count}", t("Избранное", "Favourites"))
+                    } else {
+                        format!("♥ {}", t("Избранное", "Favourites"))
+                    };
+                    if bento_tab(ui, &fav_label, self.ws.only_favorites, true, p).clicked() {
+                        self.ws.only_favorites = !self.ws.only_favorites;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let ref_btn = egui::Button::new(RichText::new("↻").size(15.0).color(p.text))
+                            .fill(p.row.gamma_multiply(0.82))
+                            .stroke(Stroke::new(1.0, Color32::from_white_alpha(22)))
+                            .corner_radius(10.0)
+                            .min_size(vec2(34.0, 34.0));
+                        if ui.add_enabled(!self.ws.loading, ref_btn).on_hover_text(t("Обновить каталог", "Refresh catalogue")).clicked() {
+                            do_refresh = true;
+                        }
+                        let imp_btn = egui::Button::new(RichText::new(t("Импорт .skinlab", "Import .skinlab")).color(p.text))
+                            .fill(p.row.gamma_multiply(0.82))
+                            .stroke(Stroke::new(1.0, Color32::from_white_alpha(22)))
+                            .corner_radius(10.0)
+                            .min_size(vec2(0.0, 34.0));
+                        if ui.add(imp_btn).clicked() {
+                            do_import = true;
+                        }
+                        let share_btn = egui::Button::new(RichText::new(t("✦ Поделиться скином", "✦ Share skin")).strong().color(p.on_fill))
+                            .fill(p.fill)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(10.0)
+                            .min_size(vec2(0.0, 34.0));
+                        let sr = ui.add(share_btn);
+                        if sr.hovered() {
+                            ui.painter().rect_stroke(sr.rect, 10.0, Stroke::new(1.2, p.title), StrokeKind::Outside);
+                        }
+                        if sr.clicked() {
+                            do_share = true;
+                        }
+                        if self.ws.loading {
+                            ui.spinner();
+                        }
+                    });
+                });
+
+                if let Some(err) = &self.ws.error {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{}: {err}", t("Не получилось загрузить Мастерскую", "Could not load Workshop")))
+                                .color(Color32::from_rgb(255, 140, 120)),
+                        );
+                        if ui.button(t("Повторить", "Retry")).clicked() {
+                            do_refresh = true;
+                        }
+                    });
+                }
+
+                ui.add_space(12.0);
+                let avail_h = ui.available_height();
+                let mut scroll = egui::ScrollArea::vertical().id_salt("ws_bento_scroll").auto_shrink([false, false]);
+                if std::mem::take(&mut self.ws.scroll_top) {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+                scroll.show(ui, |ui| {
+                    if self.ws.loading && self.ws.items.is_empty() {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(160.0);
+                            ui.spinner();
+                            ui.add_space(10.0);
+                            ui.label(RichText::new(t("Загружаю Мастерскую…", "Loading Workshop…")).color(p.weak));
+                        });
+                        return;
+                    }
+                    let Some(hero) = hero_item.as_ref() else {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(150.0);
+                            ui.label(
+                                RichText::new(if self.ws.only_favorites { "♥" } else { "✦" })
+                                    .size(38.0)
+                                    .color(if self.ws.only_favorites { HEART } else { p.accent }),
+                            );
+                            ui.add_space(10.0);
+                            let msg = if self.ws.only_favorites {
+                                t("В избранном пока пусто — нажми ♥ на скинах, которые нравятся", "No favourites yet — click ♥ on skins you like")
+                            } else if self.ws.query.trim().is_empty() {
+                                t("В Мастерской пока пусто — поделись своим скином первым!", "The Workshop is empty so far — share the first skin!")
+                            } else {
+                                t("По этому запросу ничего не нашлось.", "No skins match this search.")
+                            };
+                            ui.label(RichText::new(msg).size(15.5).color(p.weak));
+                            ui.add_space(14.0);
+                            if self.ws.only_favorites {
+                                if ui.add(primary(t("Показать все скины", "Show all skins"), 34.0)).clicked() {
+                                    self.ws.only_favorites = false;
+                                }
+                            } else if !self.ws.query.trim().is_empty() {
+                                if ui.add(primary(t("Сбросить поиск", "Clear search"), 34.0)).clicked() {
+                                    act.tag_click = Some(String::new());
+                                }
+                            } else if ui.add(primary(t("✦ Поделиться скином", "✦ Share my skin"), 34.0)).clicked() {
+                                do_share = true;
+                            }
+                        });
+                        return;
+                    };
+
+                    let others: Vec<&WorkshopSkin> = visible_items.iter().filter(|s| s.id != hero.id).collect();
+                    let gap = 14.0;
+                    let avail_w = (ui.available_width() - 4.0).max(520.0);
+                    let stack_n = if avail_w >= 860.0 { others.len().min(2) } else { 0 };
+                    let right_stack = &others[..stack_n];
+                    let bottom_grid = &others[stack_n..];
+                    let hero_h = if bottom_grid.is_empty() {
+                        (avail_h - 62.0).clamp(340.0, 560.0).round()
+                    } else {
+                        (avail_h * 0.56).clamp(320.0, 444.0).round()
+                    };
+
+                    // TOP BENTO ROW: Giant Hero Bento (65%) + 2 Stacked Trending Cards (35%)
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let hero_w = if stack_n > 0 { ((avail_w - gap) * 0.65).floor() } else { avail_w };
+                        self.paint_bento_hero(ui, hero, vec2(hero_w, hero_h), &mut act);
+
+                        if stack_n > 0 {
+                            let right_w = (avail_w - gap - hero_w).max(240.0);
+                            let card_h = if stack_n == 2 { ((hero_h - gap) / 2.0).floor() } else { hero_h };
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = gap;
+                                for (idx, item) in right_stack.iter().enumerate() {
+                                    let h = if stack_n == 2 && idx == 1 { hero_h - gap - card_h } else { card_h };
+                                    let badge = if top_dl_id.as_deref() == Some(item.id.as_str()) {
+                                        Some(t("★ ТОП СКАЧИВАНИЙ", "★ TOP DOWNLOADS"))
+                                    } else if top_like_id.as_deref() == Some(item.id.as_str()) {
+                                        Some(t("♥ ПОПУЛЯРНО СЕЙЧАС", "♥ TRENDING NOW"))
+                                    } else {
+                                        None
+                                    };
+                                    self.paint_bento_card(ui, item, vec2(right_w, h), badge, false, &mut act);
+                                }
+                            });
+                        }
+                    });
+
+                    // MIDDLE SLIM BORDERLESS TAG FILTER STRIP
+                    if !self.ws.quick_tags.is_empty() || !bottom_grid.is_empty() {
+                        ui.add_space(11.0);
+                        let tags = self.ws.quick_tags.clone();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let all_on = self.ws.query.trim().is_empty();
+                            let all_btn = egui::Button::new(
+                                RichText::new(t("Все теги", "All tags"))
+                                    .small()
+                                    .strong()
+                                    .color(if all_on { p.title } else { p.weak }),
+                            )
+                            .fill(if all_on { p.accent.gamma_multiply(0.20) } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(11.0)
+                            .min_size(vec2(0.0, 24.0));
+                            if ui.add(all_btn).clicked() && !all_on {
+                                act.tag_click = Some(String::new());
+                            }
+                            for tag in tags {
+                                let on = self.ws.query.trim().eq_ignore_ascii_case(&tag);
+                                let btn = egui::Button::new(
+                                    RichText::new(format!("#{tag}"))
+                                        .small()
+                                        .color(if on { p.title } else { p.weak }),
+                                )
+                                .fill(if on { p.accent.gamma_multiply(0.22) } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(11.0)
+                                .min_size(vec2(0.0, 24.0));
+                                if ui.add(btn).clicked() {
+                                    act.tag_click = Some(if on { String::new() } else { tag });
+                                }
+                            }
+                            if avail_w >= 1100.0 {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(t(
+                                            "Клик открывает скин в главном блоке · двойной клик сразу ставит",
+                                            "Click to spotlight a skin · double-click to install immediately",
+                                        ))
+                                        .small()
+                                        .color(p.weak),
+                                    );
+                                });
+                            }
+                        });
+                    }
+
+                    // BOTTOM FULL-WIDTH BENTO POSTER GRID (3 columns wide, 2 on compact windows)
+                    if !bottom_grid.is_empty() {
+                        ui.add_space(11.0);
+                        let cols = if avail_w >= 1020.0 { 3 } else { 2 };
+                        let card_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).floor().max(240.0);
+                        let remaining_h = (avail_h - hero_h - 60.0).max(200.0);
+                        let card_h = if bottom_grid.len() <= cols {
+                            remaining_h.clamp(210.0, 296.0).round()
+                        } else {
+                            (card_w / 1.98).round().clamp(196.0, 268.0)
+                        };
+
+                        for chunk in bottom_grid.chunks(cols) {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for item in chunk {
+                                    let badge = if top_dl_id.as_deref() == Some(item.id.as_str()) {
+                                        Some(t("★ ТОП СКАЧИВАНИЙ", "★ TOP DOWNLOADS"))
+                                    } else {
+                                        None
+                                    };
+                                    self.paint_bento_card(ui, item, vec2(card_w, card_h), badge, true, &mut act);
+                                }
+                            });
+                            ui.add_space(gap);
+                        }
+                    }
+
+                    if let Some((msg, at)) = &self.toast {
+                        if at.elapsed() < Duration::from_secs(6) {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(msg.as_str()).color(p.accent2));
+                        }
+                    }
+                });
+            });
+
+        for (id, url) in act.fetch_previews {
+            self.ensure_workshop_preview(ctx, &id, &url);
+        }
+        if let Some((id, scroll_top)) = act.select {
+            self.ws.selected = Some(id);
+            if scroll_top {
+                self.ws.scroll_top = true;
+            }
+        }
+        if let Some(id) = act.toggle_like {
+            self.toggle_favorite(ctx, &id);
+        }
+        if let Some(tag) = act.tag_click {
+            self.ws.query = tag;
+            self.ws.search_due = None;
+            do_refresh = true;
+        }
+        if do_refresh {
+            self.refresh_workshop(ctx);
+        }
+        if do_share {
+            self.open_share();
+        }
+        if do_import {
+            self.import_skin_dialog();
+        }
+        if let Some(item) = act.install {
+            self.install_workshop_skin(ctx, item);
+        }
+        if let Some(item) = act.zoom {
+            self.ws.zoom = Some(item);
+        }
+        if let Some((skin_id, skin_name)) = act.report {
+            self.ws.report = Some(ReportDraft { skin_id, skin_name, reason: String::new(), submitting: false, error: None });
+        }
+
+        // Full-size preview lightbox when clicking inspector preview
+        if let Some(item) = self.ws.zoom.clone() {
+            let screen = ctx.screen_rect();
+            let mut close_zoom = false;
+            let mut install_zoom = false;
+            let z_w = (screen.width() - 140.0).clamp(580.0, 1020.0);
+            let zmodal = egui::Modal::new(Id::new("workshop_zoom"))
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.window)
+                        .stroke(Stroke::new(1.0, p.line))
+                        .corner_radius(16.0)
+                        .inner_margin(Margin::same(18)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(z_w);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&item.name).size(19.0).strong().color(p.title));
+                        ui.label(RichText::new(format!("{} {}", t("от", "by"), item.author)).color(p.accent));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon(ui, "✕", t("Закрыть", "Close")).clicked() {
+                                close_zoom = true;
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    if let Some(tex) = self.ws_preview_tex(&item.id) {
+                        let sz = tex.size();
+                        let h = (z_w * sz[1] as f32 / sz[0].max(1) as f32).min(screen.height() - 250.0);
+                        let w = h * sz[0] as f32 / sz[1].max(1) as f32;
+                        let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                        paint_rounded_image(ui, r, tex, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), CornerRadius::same(10));
+                        ui.painter().rect_stroke(r, 10.0, Stroke::new(1.0, p.line), StrokeKind::Outside);
+                    }
+                    if !item.description.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(&item.description).color(p.text));
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(self.ws.installing.is_none(), primary(t("⬇ Установить скин", "⬇ Install skin"), 32.0)).clicked() {
+                            install_zoom = true;
+                        }
+                        if ui.add(egui::Button::new(t("Закрыть", "Close")).min_size(vec2(0.0, 32.0))).clicked() {
+                            close_zoom = true;
+                        }
+                    });
+                });
+            if install_zoom {
+                self.ws.zoom = None;
+                self.install_workshop_skin(ctx, item);
+            } else if close_zoom || zmodal.should_close() {
+                self.ws.zoom = None;
+            }
+        }
+    }
+
+    fn paint_bento_hero(&self, ui: &mut egui::Ui, item: &WorkshopSkin, size: egui::Vec2, act: &mut BentoActions) {
+        let p = pal();
+        if !self.ws.previews.contains_key(&item.id) {
+            act.fetch_previews.push((item.id.clone(), item.preview_url.clone()));
+        }
+        let radius = 18u8;
+        let liked = self.is_favorite(&item.id);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+
+        // Outer ambient aura matching the selected skin's palette
+        ui.painter().add(
+            egui::Shadow { offset: [0, 12], blur: 40, spread: 0, color: p.accent.gamma_multiply(0.24) }
+                .as_shape(rect, CornerRadius::same(radius)),
+        );
+        ui.painter().rect_filled(rect, radius as f32, p.deep);
+
+        match self.ws_preview_tex(&item.id) {
+            Some(tex) => {
+                paint_rounded_image(ui, rect, tex, cover_uv(tex.size(), rect), CornerRadius::same(radius));
+            }
+            None => {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "✦", FontId::proportional(34.0), p.weak);
+            }
+        }
+
+        // Smooth top & bottom rounded scrims keeping upper artwork vivid and bottom info ultra-legible
+        paint_top_scrim(ui.painter(), rect, radius, 68.0, 68);
+        paint_bottom_scrim(ui.painter(), rect, radius, (rect.height() * 0.58).clamp(180.0, 245.0), 242);
+
+        // Clickable middle artwork zone: single click enlarges, double click installs
+        let art_rect = Rect::from_min_max(pos2(rect.left() + 8.0, rect.top() + 50.0), pos2(rect.right() - 8.0, rect.bottom() - 134.0));
+        let art_resp = ui.interact(art_rect, ui.make_persistent_id(("ws_hero_art", &item.id)), Sense::click());
+        if art_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if art_resp.clicked() {
+            act.zoom = Some(item.clone());
+        }
+        if art_resp.double_clicked() {
+            act.install = Some(item.clone());
+        }
+
+        // Luminous accent rim
+        let rim = if art_resp.hovered() { p.accent } else { p.accent.gamma_multiply(0.76) };
+        ui.painter().rect_stroke(rect, radius as f32, Stroke::new(1.6, rim), StrokeKind::Inside);
+
+        // Top-left floating pills: ★ ВЫБРАННЫЙ СКИН + file size
+        let badge_text = if liked {
+            t("♥ В ИЗБРАННОМ", "♥ FAVOURITED")
+        } else {
+            t("★ ВЫБРАННЫЙ СКИН", "★ FEATURED SKIN")
+        };
+        let badge_fg = if liked { HEART_COLOR } else { p.accent };
+        let badge_g = ui.painter().layout_no_wrap(badge_text.to_string(), FontId::proportional(11.5), badge_fg);
+        let badge_r = Rect::from_min_size(rect.min + vec2(18.0, 15.0), vec2(badge_g.size().x + 20.0, 26.0));
+        ui.painter().rect_filled(badge_r, 9.0, Color32::from_rgba_unmultiplied(20, 15, 34, 212));
+        ui.painter().rect_stroke(badge_r, 9.0, Stroke::new(1.0, badge_fg.gamma_multiply(0.55)), StrokeKind::Inside);
+        ui.painter().galley(pos2(badge_r.left() + 10.0, badge_r.center().y - badge_g.size().y * 0.5), badge_g, badge_fg);
+
+        let size_g = ui.painter().layout_no_wrap(format_bytes(item.size), FontId::proportional(11.5), Color32::from_white_alpha(220));
+        let size_r = Rect::from_min_size(pos2(badge_r.right() + 8.0, badge_r.top()), vec2(size_g.size().x + 18.0, 26.0));
+        ui.painter().rect_filled(size_r, 9.0, Color32::from_rgba_unmultiplied(16, 13, 26, 194));
+        ui.painter().rect_stroke(size_r, 9.0, Stroke::new(1.0, Color32::from_white_alpha(32)), StrokeKind::Inside);
+        ui.painter().galley(pos2(size_r.left() + 9.0, size_r.center().y - size_g.size().y * 0.5), size_g, Color32::from_white_alpha(220));
+
+        // Top-right floating glass pills: Fullscreen zoom & subtle Report
+        let tr_rect = Rect::from_min_max(pos2(rect.right() - 320.0, rect.top() + 14.0), pos2(rect.right() - 16.0, rect.top() + 44.0));
+        let mut tru = ui.new_child(UiBuilder::new().max_rect(tr_rect).layout(Layout::right_to_left(Align::Center)));
+        tru.spacing_mut().item_spacing.x = 8.0;
+        let zoom_btn = egui::Button::new(RichText::new(t("↗ Во весь экран", "↗ Fullscreen")).small().strong().color(Color32::WHITE))
+            .fill(Color32::from_rgba_unmultiplied(16, 13, 26, 198))
+            .stroke(Stroke::new(1.0, Color32::from_white_alpha(38)))
+            .corner_radius(9.0)
+            .min_size(vec2(0.0, 26.0));
+        if tru.add(zoom_btn).clicked() {
+            act.zoom = Some(item.clone());
+        }
+        let rep_btn = egui::Button::new(RichText::new(t("Пожаловаться", "Report")).small().color(Color32::from_white_alpha(175)))
+            .fill(Color32::from_rgba_unmultiplied(16, 13, 26, 160))
+            .stroke(Stroke::new(1.0, Color32::from_white_alpha(24)))
+            .corner_radius(9.0)
+            .min_size(vec2(0.0, 26.0));
+        if tru.add(rep_btn).clicked() {
+            act.report = Some((item.id.clone(), item.name.clone()));
+        }
+
+        // Bottom overlay: left typography/ribbon/tags + right interactive likes/downloads/install CTA
+        let busy_this = self.ws.installing.as_deref() == Some(item.id.as_str());
+        let busy_any = self.ws.installing.is_some();
+        let installed = self.ws.installed_ids.contains(&item.id);
+        let cta_label = if installed {
+            t("✓ Установлен", "✓ Installed")
+        } else {
+            t("⬇ Установить скин", "⬇ Install skin")
+        };
+
+        let actions_w = 344.0_f32.min(rect.width() * 0.44);
+        let actions_rect = Rect::from_min_max(
+            pos2(rect.right() - 20.0 - actions_w, rect.bottom() - 62.0),
+            pos2(rect.right() - 20.0, rect.bottom() - 18.0),
+        );
+        let mut au = ui.new_child(UiBuilder::new().max_rect(actions_rect).layout(Layout::right_to_left(Align::Center)));
+        au.spacing_mut().item_spacing.x = 8.0;
+
+        if busy_this {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(24, 19, 40, 232))
+                .stroke(Stroke::new(1.0, p.accent))
+                .corner_radius(10.0)
+                .inner_margin(Margin::symmetric(14, 9))
+                .show(&mut au, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(t("Устанавливаю…", "Installing…")).strong().color(Color32::WHITE));
+                    });
+                });
+        } else {
+            let install_btn = egui::Button::new(RichText::new(cta_label).size(14.5).strong().color(p.on_fill))
+                .fill(p.fill)
+                .stroke(Stroke::NONE)
+                .corner_radius(10.0)
+                .min_size(vec2(174.0, 40.0));
+            let ir = au.add_enabled(!busy_any, install_btn);
+            if ir.hovered() {
+                au.painter().rect_stroke(ir.rect, 10.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
+            }
+            if ir.clicked() {
+                act.install = Some(item.clone());
+            }
+        }
+
+        // Downloads glass pill (exact 40px height matching the CTA and like pill)
+        let dl_pill = egui::Button::new(RichText::new(format!("⬇ {}", item.downloads)).size(13.5).strong().color(Color32::from_white_alpha(232)))
+            .fill(Color32::from_rgba_unmultiplied(20, 16, 32, 214))
+            .stroke(Stroke::new(1.0, Color32::from_white_alpha(30)))
+            .corner_radius(10.0)
+            .min_size(vec2(64.0, 40.0))
+            .sense(Sense::hover());
+        au.add(dl_pill);
+
+        // Clickable Like / Favorite pill
+        let like_btn = egui::Button::new(
+            RichText::new(format!("{} {}", if liked { "♥" } else { "♡" }, item.likes))
+                .size(13.5)
+                .strong()
+                .color(if liked { HEART_COLOR } else { Color32::WHITE }),
+        )
+        .fill(if liked {
+            Color32::from_rgba_unmultiplied(54, 18, 34, 224)
+        } else {
+            Color32::from_rgba_unmultiplied(20, 16, 32, 214)
+        })
+        .stroke(Stroke::new(1.0, if liked { HEART_COLOR } else { Color32::from_white_alpha(34) }))
+        .corner_radius(10.0)
+        .min_size(vec2(64.0, 40.0));
+        let tip = if liked {
+            t("Убрать из избранного", "Remove from favourites")
+        } else {
+            t("Лайкнуть и добавить в избранное", "Like and add to favourites")
+        };
+        if au.add(like_btn).on_hover_text(tip).clicked() {
+            act.toggle_like = Some(item.id.clone());
+        }
+
+        // Left metadata overlay (clamped cleanly away from action buttons)
+        let left_w = (rect.width() - 40.0 - actions_w - 18.0).max(200.0);
+        let has_desc = !item.description.trim().is_empty();
+        let meta_h = if has_desc { 112.0 } else { 76.0 };
+        let meta_rect = Rect::from_min_max(
+            pos2(rect.left() + 22.0, (rect.bottom() - 18.0 - meta_h).max(rect.top() + 56.0)),
+            pos2(rect.left() + 22.0 + left_w, rect.bottom() - 18.0),
+        );
+        let mut mu = ui.new_child(UiBuilder::new().max_rect(meta_rect).layout(Layout::bottom_up(Align::LEFT)));
+        mu.spacing_mut().item_spacing.y = 7.0;
+
+        // Bottom line of metadata: seamless palette ribbon + clickable #tags
+        let tags: Vec<&str> = item.tags.split(',').map(str::trim).filter(|s| !s.is_empty()).take(4).collect();
+        if !item.colors.is_empty() || !tags.is_empty() {
+            mu.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                if !item.colors.is_empty() {
+                    let (rr, _) = ui.allocate_exact_size(vec2(142.0, 10.0), Sense::hover());
+                    paint_color_ribbon(ui.painter(), rr, &item.colors);
+                    ui.add_space(4.0);
+                }
+                for tag in tags {
+                    let active = self.ws.query.trim().eq_ignore_ascii_case(tag);
+                    let chip = egui::Button::new(
+                        RichText::new(format!("#{tag}"))
+                            .small()
+                            .color(if active { p.on_fill } else { Color32::from_white_alpha(230) }),
+                    )
+                    .fill(if active { p.fill } else { Color32::from_rgba_unmultiplied(255, 255, 255, 24) })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(6.0)
+                    .min_size(vec2(0.0, 21.0));
+                    if ui.add(chip).clicked() {
+                        act.tag_click = Some(if active { String::new() } else { tag.to_string() });
+                    }
+                }
+            });
+        }
+
+        if has_desc {
+            let desc = if item.description.chars().count() > 125 {
+                let cut: String = item.description.chars().take(124).collect();
+                format!("{cut}…")
+            } else {
+                item.description.clone()
+            };
+            mu.add(egui::Label::new(RichText::new(desc).size(13.5).color(Color32::from_white_alpha(220))).wrap());
+        }
+
+        // Title + author line (bottom-aligned for clean editorial baseline)
+        mu.with_layout(Layout::left_to_right(Align::BOTTOM), |ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.add(egui::Label::new(RichText::new(&item.name).size(28.0).strong().color(Color32::WHITE)).truncate());
+            ui.add(
+                egui::Label::new(RichText::new(format!("{} {}", t("от", "by"), item.author)).size(14.0).strong().color(p.accent))
+                    .truncate(),
+            );
+        });
+    }
+
+    fn paint_bento_card(
+        &self,
+        ui: &mut egui::Ui,
+        item: &WorkshopSkin,
+        size: egui::Vec2,
+        badge: Option<&str>,
+        scroll_top: bool,
+        act: &mut BentoActions,
+    ) {
+        let p = pal();
+        if !self.ws.previews.contains_key(&item.id) {
+            act.fetch_previews.push((item.id.clone(), item.preview_url.clone()));
+        }
+        let radius = 14u8;
+        let is_fav = self.is_favorite(&item.id);
+        let (card_rect, card_resp) = ui.allocate_exact_size(size, Sense::click());
+        let hovered = ui.rect_contains_pointer(card_rect);
+        if hovered {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+
+        ui.painter().rect_filled(card_rect, radius as f32, p.deep);
+        match self.ws_preview_tex(&item.id) {
+            Some(tex) => {
+                paint_rounded_image(ui, card_rect, tex, cover_uv(tex.size(), card_rect), CornerRadius::same(radius));
+            }
+            None => {
+                ui.painter().text(card_rect.center(), egui::Align2::CENTER_CENTER, "✦", FontId::proportional(26.0), p.weak);
+            }
+        }
+
+        // Bottom rounded scrim — keeps upper 60% of artwork bright and untouched
+        paint_bottom_scrim(ui.painter(), card_rect, radius, (card_rect.height() * 0.56).clamp(92.0, 146.0), 238);
+
+        // Optional top-left trending badge (★ ТОП СКАЧИВАНИЙ / ♥ ПОПУЛЯРНО СЕЙЧАС)
+        if let Some(label) = badge {
+            let tint = if label.starts_with('♥') { HEART_COLOR } else { Color32::from_rgb(244, 224, 178) };
+            let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(11.0), tint);
+            let br = Rect::from_min_size(card_rect.min + vec2(12.0, 11.0), vec2(g.size().x + 18.0, 23.0));
+            ui.painter().rect_filled(br, 8.0, Color32::from_rgba_unmultiplied(15, 12, 24, 206));
+            ui.painter().rect_stroke(br, 8.0, Stroke::new(1.0, Color32::from_white_alpha(34)), StrokeKind::Inside);
+            ui.painter().galley(pos2(br.left() + 9.0, br.center().y - g.size().y * 0.5), g, tint);
+        }
+
+        // Top-right quick favorite circle button (always visible when liked, appears on hover)
+        let mut heart_clicked = false;
+        if is_fav || hovered {
+            let h_rect = Rect::from_min_size(pos2(card_rect.right() - 38.0, card_rect.top() + 10.0), vec2(28.0, 28.0));
+            let h_resp = ui.interact(h_rect, ui.make_persistent_id(("ws_bfav", &item.id)), Sense::click());
+            let h_bg = if is_fav {
+                Color32::from_rgba_unmultiplied(50, 16, 32, 214)
+            } else if h_resp.hovered() {
+                Color32::from_black_alpha(215)
+            } else {
+                Color32::from_black_alpha(155)
+            };
+            ui.painter().rect_filled(h_rect, 14.0, h_bg);
+            if is_fav || h_resp.hovered() {
+                ui.painter().rect_stroke(
+                    h_rect,
+                    14.0,
+                    Stroke::new(1.0, if is_fav { HEART_COLOR } else { Color32::from_white_alpha(100) }),
+                    StrokeKind::Inside,
+                );
+            }
+            ui.painter().text(
+                h_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if is_fav { "♥" } else { "♡" },
+                FontId::proportional(14.0),
+                if is_fav { HEART_COLOR } else { Color32::WHITE },
+            );
+            if h_resp.on_hover_text(t("В избранное", "Favourite")).clicked() {
+                act.toggle_like = Some(item.id.clone());
+                heart_clicked = true;
+            }
+        }
+
+        // Bottom 2-row overlay directly on the scrim: Title + palette dots / Author + ♥ · ⬇
+        let foot = Rect::from_min_max(
+            pos2(card_rect.left() + 14.0, card_rect.bottom() - 52.0),
+            pos2(card_rect.right() - 14.0, card_rect.bottom() - 10.0),
+        );
+        let mut fu = ui.new_child(UiBuilder::new().max_rect(foot).layout(Layout::top_down(Align::LEFT)));
+        fu.spacing_mut().item_spacing.y = 3.0;
+        fu.horizontal(|ui| {
+            let dots_w = (item.colors.len().min(4) as f32) * 14.0 + 8.0;
+            let title_w = (foot.width() - dots_w).max(90.0);
+            ui.allocate_ui_with_layout(vec2(title_w, 20.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(&item.name).size(15.5).strong().color(Color32::WHITE)).truncate());
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for rgb in item.colors.iter().take(4).rev() {
+                    let (cr, _) = ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
+                    ui.painter().circle_filled(cr.center(), 4.5, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                    ui.painter().circle_stroke(cr.center(), 4.5, Stroke::new(0.8, Color32::from_black_alpha(120)));
+                }
+            });
+        });
+        fu.horizontal(|ui| {
+            ui.add(
+                egui::Label::new(RichText::new(format!("{} {}", t("от", "by"), item.author)).small().color(Color32::from_white_alpha(188)))
+                    .truncate(),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(RichText::new(format!("⬇ {}", item.downloads)).small().strong().color(Color32::from_white_alpha(230)));
+                ui.label(
+                    RichText::new(format!("{} {}", if is_fav { "♥" } else { "♡" }, item.likes))
+                        .small()
+                        .strong()
+                        .color(if is_fav { HEART_COLOR } else { Color32::from_white_alpha(230) }),
+                );
+            });
+        });
+
+        // Subtle glass border that brightens smoothly on hover
+        let stroke = if hovered {
+            Stroke::new(1.5, p.accent.gamma_multiply(0.85))
+        } else {
+            Stroke::new(1.0, Color32::from_white_alpha(26))
+        };
+        ui.painter().rect_stroke(card_rect, radius as f32, stroke, StrokeKind::Inside);
+
+        if !heart_clicked {
+            if card_resp.clicked() {
+                act.select = Some((item.id.clone(), scroll_top));
+            }
+            if card_resp.double_clicked() {
+                act.install = Some(item.clone());
+            }
+        }
+    }
+
+    fn share_modal(&mut self, ctx: &egui::Context) {
+        if self.ws.share.is_none() {
+            return;
+        }
+        let p = pal();
+        let (mut submit, mut close) = (false, false);
+        let busy = self.ws.share.as_ref().is_some_and(|d| d.submitting);
+        let layers_count = self.skin().layers.len();
+        let swatches: Vec<[u8; 3]> = {
+            let w = self.skin().wanted();
+            if !w.palette.is_empty() {
+                w.palette.iter().take(6).map(|(rgb, _)| *rgb).collect()
+            } else {
+                vec![w.accent1, w.accent2]
+            }
+        };
+
+        let modal = egui::Modal::new(Id::new("workshop_share"))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.window)
+                    .stroke(Stroke::new(1.0, p.line))
+                    .corner_radius(16.0)
+                    .inner_margin(Margin::same(22)),
+            )
+            .show(ctx, |ui| {
+                let total_w = 720.0;
+                ui.set_min_width(total_w);
+                ui.set_max_width(total_w);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("✦").size(20.0).strong().color(p.accent2));
+                    ui.label(RichText::new(t("Поделиться скином в Мастерской", "Share skin to Workshop")).size(20.0).strong().color(p.title));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !busy && icon(ui, "✕", t("Закрыть", "Close")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+                let (sep_r, _) = ui.allocate_exact_size(vec2(total_w, 2.0), Sense::hover());
+                strip(ui.painter(), sep_r, &[p.accent, p.accent2, Color32::TRANSPARENT]);
+                ui.add_space(16.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 22.0;
+
+                    // Left column: live preview + palette
+                    let left_w = 360.0;
+                    ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                        ui.set_min_width(left_w);
+                        ui.set_max_width(left_w);
+                        let h = match &self.tex {
+                            Some(tex) => {
+                                let sz = tex.size();
+                                (left_w * sz[1] as f32 / sz[0].max(1) as f32).clamp(135.0, 210.0).round()
+                            }
+                            None => (left_w * 9.0 / 16.0).round(),
+                        };
+                        let (pr, _) = ui.allocate_exact_size(vec2(left_w, h), Sense::hover());
+                        ui.painter().add(
+                            egui::Shadow { offset: [0, 6], blur: 24, spread: 0, color: p.accent.gamma_multiply(0.22) }
+                                .as_shape(pr, CornerRadius::same(12)),
+                        );
+                        if let Some(tex) = &self.tex {
+                            paint_rounded_image(ui, pr, tex, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), CornerRadius::same(12));
+                        } else {
+                            ui.painter().rect_filled(pr, 12.0, p.deep);
+                        }
+                        ui.painter().rect_stroke(pr, 12.0, Stroke::new(1.0, Color32::from_white_alpha(28)), StrokeKind::Inside);
+
+                        if !swatches.is_empty() {
+                            ui.add_space(12.0);
+                            let n = swatches.len();
+                            let gap = 6.0;
+                            let sw = ((left_w - gap * (n.saturating_sub(1)) as f32) / n as f32).floor();
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for rgb in &swatches {
+                                    let (sr, _) = ui.allocate_exact_size(vec2(sw, 16.0), Sense::hover());
+                                    ui.painter().rect_filled(sr, 6.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                                    ui.painter().rect_stroke(sr, 6.0, Stroke::new(1.0, Color32::from_white_alpha(26)), StrokeKind::Inside);
+                                }
+                            });
+                        }
+
+                        ui.add_space(12.0);
+                        egui::Frame::new()
+                            .fill(p.row.gamma_multiply(0.75))
+                            .corner_radius(10.0)
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(left_w - 24.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}: {}  ·  {}",
+                                        t("Картинок в скине", "Pictures in skin"),
+                                        layers_count,
+                                        t("превью добавится само", "preview included automatically")
+                                    ))
+                                    .small()
+                                    .color(p.text),
+                                );
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(t(
+                                        "После короткой проверки модератором скин появится в Мастерской для всех.",
+                                        "After a quick moderator review, your skin appears in the Workshop for everyone.",
+                                    ))
+                                    .small()
+                                    .color(p.weak),
+                                );
+                            });
+                    });
+
+                    // Right column: clean stacked form fields
+                    let right_w = total_w - left_w - 22.0;
+                    ui.allocate_ui_with_layout(vec2(right_w, 0.0), Layout::top_down(Align::LEFT), |ui| {
+                        ui.set_min_width(right_w);
+                        ui.set_max_width(right_w);
+                        if let Some(d) = self.ws.share.as_mut() {
+                            ui.add_enabled_ui(!d.submitting, |ui| {
+                                ui.label(RichText::new(t("Название скина", "Skin name")).small().color(p.weak));
+                                ui.add(egui::TextEdit::singleline(&mut d.name).char_limit(60).desired_width(right_w));
+                                ui.add_space(8.0);
+
+                                ui.label(RichText::new(t("Автор", "Author")).small().color(p.weak));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut d.author)
+                                        .hint_text(t("Твой ник", "Your handle"))
+                                        .char_limit(40)
+                                        .desired_width(right_w),
+                                );
+                                ui.add_space(8.0);
+
+                                ui.label(RichText::new(t("Теги (через запятую)", "Tags (comma-separated)")).small().color(p.weak));
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut d.tags)
+                                        .hint_text(t("манга, фиолетовый, тёмный", "manga, purple, dark"))
+                                        .char_limit(120)
+                                        .desired_width(right_w),
+                                );
+                                ui.add_space(8.0);
+
+                                ui.label(RichText::new(t("Описание (необязательно)", "Description (optional)")).small().color(p.weak));
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut d.description)
+                                        .hint_text(t("Пара слов о стиле скина…", "A few words about the vibe…"))
+                                        .desired_rows(3)
+                                        .char_limit(300)
+                                        .desired_width(right_w),
+                                );
+                            });
+                            if let Some(err) = &d.error {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 140, 120)));
+                            }
+                            ui.add_space(14.0);
+                            if d.submitting {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(t("Упаковываю и отправляю…", "Packing and uploading…"));
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    let btn = egui::Button::new(
+                                        RichText::new(t("⬆ Отправить в Мастерскую", "⬆ Submit to Workshop")).strong().color(p.on_fill),
+                                    )
+                                    .fill(p.fill)
+                                    .corner_radius(8.0)
+                                    .min_size(vec2(right_w - 86.0, 36.0));
+                                    let r = ui.add(btn);
+                                    if r.hovered() {
+                                        ui.painter().rect_stroke(r.rect, 8.0, Stroke::new(1.5, p.title), StrokeKind::Outside);
+                                    }
+                                    if r.clicked() {
+                                        submit = true;
+                                    }
+                                    if ui.add(egui::Button::new(t("Отмена", "Cancel")).min_size(vec2(78.0, 36.0))).clicked() {
+                                        close = true;
+                                    }
+                                });
+                            }
+                        }
+                    });
+                });
+            });
+        if modal.should_close() && !busy {
+            close = true;
+        }
+        if submit {
+            self.submit_share(ctx);
+        } else if close {
+            self.ws.share = None;
+        }
+    }
+
+    fn report_modal(&mut self, ctx: &egui::Context) {
+        if self.ws.report.is_none() {
+            return;
+        }
+        let (mut submit, mut close) = (false, false);
+        let busy = self.ws.report.as_ref().is_some_and(|r| r.submitting);
+        let modal = egui::Modal::new(Id::new("workshop_report")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.heading(t("Пожаловаться на скин", "Report skin"));
+            ui.add_space(4.0);
+            if let Some(rep) = self.ws.report.as_mut() {
+                ui.label(RichText::new(&rep.skin_name).strong());
+                ui.add_space(6.0);
+                ui.add_enabled_ui(!rep.submitting, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut rep.reason)
+                            .hint_text(t("Причина (нарушение прав, неприемлемый контент…)", "Reason (copyright, inappropriate content…)"))
+                            .desired_rows(3)
+                            .char_limit(300)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                if let Some(err) = &rep.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).small().color(Color32::from_rgb(255, 140, 120)));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if rep.submitting {
+                        ui.spinner();
+                        ui.label(t("Отправляю…", "Sending…"));
+                    } else {
+                        if ui.add(primary(t("Отправить", "Send"), 26.0)).clicked() {
+                            submit = true;
+                        }
+                        if ui.button(t("Отмена", "Cancel")).clicked() {
+                            close = true;
+                        }
+                    }
+                });
+            }
+        });
+        if modal.should_close() && !busy {
+            close = true;
+        }
+        if submit {
+            self.submit_report(ctx);
+        } else if close {
+            self.ws.report = None;
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() || ctx.wants_keyboard_input() || ctx.memory(|m| m.focused().is_some()) {
+        if self.dialog.is_some()
+            || self.update_open
+            || self.ws.open
+            || self.ws.share.is_some()
+            || self.ws.report.is_some()
+            || ctx.wants_keyboard_input()
+            || ctx.memory(|m| m.focused().is_some())
+        {
             return;
         }
         let Some(i) = self.sel else { return };
@@ -2036,7 +3804,12 @@ impl Editor {
 
     fn shot_step(&mut self, ctx: &egui::Context) {
         let frames = self.frames;
-        let ready = self.tex.is_some();
+        let ws_ready = !self.ws.open
+            || (self.ws.loaded_once
+                && !self.ws.loading
+                && self.ws.preview_inflight == 0
+                && self.ws.items.iter().all(|it| !matches!(self.ws.previews.get(&it.id), None | Some(WsPreview::Loading))));
+        let ready = (self.ws.open || self.tex.is_some()) && ws_ready;
         let Some(shot) = &mut self.shot else { return };
         ctx.request_repaint();
         let got = ctx.input(|i| {
@@ -2070,16 +3843,23 @@ impl eframe::App for Editor {
         self.take_dropped(ctx);
         self.receive_done();
         self.receive_update(ctx);
+        self.receive_workshop(ctx);
         self.follow_colors(ctx);
         palette::light_selection(ctx);
         self.backdrop(ctx);
         self.top_bar(ctx);
-        self.side_panel(ctx);
-        // the side panel's changes reach this frame's preview
-        self.sync_preview();
-        self.central(ctx);
+        if self.ws.open {
+            self.workshop_view(ctx);
+        } else {
+            self.side_panel(ctx);
+            // the side panel's changes reach this frame's preview
+            self.sync_preview();
+            self.central(ctx);
+        }
         self.dialogs(ctx);
         self.update_dialog(ctx);
+        self.share_modal(ctx);
+        self.report_modal(ctx);
         self.shortcuts(ctx);
         // changes made on the preview itself show in the next frame
         let skin = &self.cfg.skins[self.cfg.active];

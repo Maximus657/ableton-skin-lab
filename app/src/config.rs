@@ -196,11 +196,15 @@ pub struct Config {
     pub skins: Vec<Skin>,
     /// interface language: "ru", "en", or empty for the language of Windows
     pub lang: String,
+    /// remembered author nickname for sharing skins in the Workshop
+    pub author: String,
+    /// Workshop skin IDs saved to favourites / liked
+    pub favorites: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { enabled: true, active: 0, skins: Vec::new(), lang: String::new() }
+        Config { enabled: true, active: 0, skins: Vec::new(), lang: String::new(), author: String::new(), favorites: Vec::new() }
     }
 }
 
@@ -263,6 +267,33 @@ pub fn pictures_dir() -> PathBuf {
     let d = dir().join("pictures");
     let _ = std::fs::create_dir_all(&d);
     d
+}
+
+pub fn workshop_cache_dir() -> PathBuf {
+    let d = dir().join("workshop_cache");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Random anonymous install identifier (32 lowercase hex chars), kept in `%APPDATA%\SkinLab\install.id`.
+pub fn install_id() -> String {
+    let path = dir().join("install.id");
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let s = s.trim().to_ascii_lowercase();
+        if s.len() >= 16 && s.len() <= 64 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+            return s;
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let r = || {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(0x51a7_cafe_babe_d00d);
+        h.finish()
+    };
+    let id = format!("{:016x}{:016x}", r(), r());
+    let _ = std::fs::write(&path, &id);
+    id
 }
 
 #[derive(Debug)]
@@ -339,25 +370,32 @@ pub fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
+/// Stores raw picture bytes in Skin Lab's own folder (deduplicated by content hash).
+pub fn import_picture_bytes(stem: &str, ext: &str, bytes: &[u8]) -> Result<String, String> {
+    let stem: String = stem
+        .replace(' ', "_")
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+        .take(40)
+        .collect();
+    let ext: String = ext.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    let ext = if ext.is_empty() { "png".to_string() } else { ext };
+    let dst = pictures_dir().join(format!("{stem}-{:08x}.{ext}", fnv(bytes) as u32));
+    if !dst.exists() {
+        std::fs::write(&dst, bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    Ok(dst.to_string_lossy().into_owned())
+}
+
 /// Copies a picture into Skin Lab's own folder, so skins survive the original being moved.
 pub fn import_picture(src: &Path) -> Result<String, String> {
     if src.starts_with(pictures_dir()) {
         return Ok(src.to_string_lossy().into_owned());
     }
     let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
-    let stem: String = src
-        .file_stem()
-        .map(|s| {
-            let s = s.to_string_lossy().replace(' ', "_");
-            s.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').take(40).collect()
-        })
-        .unwrap_or_default();
-    let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_else(|| "png".into());
-    let dst = pictures_dir().join(format!("{stem}-{:08x}.{ext}", fnv(&bytes) as u32));
-    if !dst.exists() {
-        std::fs::write(&dst, &bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
-    }
-    Ok(dst.to_string_lossy().into_owned())
+    let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = src.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "png".into());
+    import_picture_bytes(&stem, &ext, &bytes)
 }
 
 /// A skin made from one picture: it covers the whole window and gives the colours.
@@ -564,7 +602,7 @@ mod tests {
     #[test]
     fn save_roundtrip_leaves_no_temp_file() {
         let path = std::env::temp_dir().join(format!("skinlab-test-save-{}.json", std::process::id()));
-        let cfg = Config { enabled: false, active: 0, skins: vec![Skin::new("Test")], lang: "en".into() };
+        let cfg = Config { enabled: false, active: 0, skins: vec![Skin::new("Test")], lang: "en".into(), author: String::new(), favorites: Vec::new() };
         save(&path, &cfg).unwrap();
         assert!(!path.with_extension(format!("{}.tmp", std::process::id())).exists());
         assert_eq!(load_checked::<Config>(&path).unwrap(), cfg);

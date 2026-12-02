@@ -27,7 +27,7 @@
 - **The app wears your skin.** The editor itself takes the colours of your pictures: panels, buttons, sliders and, on Windows 11, the title bar, over a soft glow made from the preview. Switch skins and it all fades to the new colours.
 - **See it first.** The editor shows your own Live window with the skin on it. Drag pictures with the mouse, resize them by the corners or with the wheel, blur, dim, rotate and mirror them.
 - **Line art and dark art.** *Lines only* turns a drawing on white paper into light chalk lines; *Black background → panel colour* melts a dark picture into Live's panels.
-- **As many skins as you like**, switched in the editor or from the tray.
+- **As many skins as you like**, switched in the editor or from the tray, exported/imported as `.skinlab` files, or installed in one click from the built-in **Workshop**.
 - **Updates itself** from this page, and speaks **English and Russian**.
 
 | | |
