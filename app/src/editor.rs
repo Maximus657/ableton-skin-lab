@@ -2,6 +2,7 @@
 //! interface colours, over a preview of Live drawn with the overlay's own shader. Changes are
 //! saved as they happen; the background engine picks them up and shows them in Live.
 
+use crate::ai_api::{self, AiServer, ApiCommand, ApiPayload, ApiRequest};
 use crate::config::{self, Colors, Config, Fit, Layer, Skin, Snapshot, APP_NAME, ZONES};
 use crate::engine::scene;
 use crate::lang::{self, t};
@@ -380,6 +381,33 @@ impl WorkshopUi {
     }
 }
 
+struct AiUi {
+    open: bool,
+    show_key: bool,
+    server: Option<AiServer>,
+    tx: Sender<ApiRequest>,
+    rx: Receiver<ApiRequest>,
+    error: Option<String>,
+    last_activity: Option<(String, Instant)>,
+    copied: Option<(&'static str, Instant)>,
+}
+
+impl AiUi {
+    fn new() -> AiUi {
+        let (tx, rx) = channel();
+        AiUi {
+            open: false,
+            show_key: false,
+            server: None,
+            tx,
+            rx,
+            error: None,
+            last_activity: None,
+            copied: None,
+        }
+    }
+}
+
 struct Editor {
     cfg: Config,
     /// the selected picture: index into the active skin's layers
@@ -433,6 +461,7 @@ struct Editor {
     update_tx: Sender<UpdMsg>,
     update_rx: Receiver<UpdMsg>,
     ws: WorkshopUi,
+    ai: AiUi,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -861,6 +890,7 @@ impl Editor {
             update_tx,
             update_rx,
             ws: WorkshopUi::new(),
+            ai: AiUi::new(),
         };
         e.saved_sig = theme_sig(&e.skin().colors);
         e.load_frame();
@@ -871,10 +901,20 @@ impl Editor {
             match std::env::var("SKINLAB_SHOT_VIEW").ok().as_deref() {
                 Some("workshop") => e.open_workshop(&cc.egui_ctx),
                 Some("share") => e.open_share(),
+                Some("ai") => {
+                    if e.cfg.ai_api.api_key.is_empty() {
+                        e.cfg.ai_api.api_key = config::generate_api_key();
+                    }
+                    e.cfg.ai_api.enabled = true;
+                    e.ai.open = true;
+                }
                 _ => {}
             }
         }
         if e.shot.is_none() {
+            if e.cfg.ai_api.enabled {
+                e.sync_ai_server(&cc.egui_ctx);
+            }
             e.ask_snapshot();
             if updated {
                 e.toast(format!("{} {}", t("Ableton Skin Lab обновлён до версии", "Ableton Skin Lab is updated to version"), update::VERSION));
@@ -1335,7 +1375,7 @@ impl Editor {
         self.next_poll = now + Duration::from_millis(700);
         // settings changed elsewhere (the tray menu)
         let m = mtime(&config::config_path());
-        if m != self.cfg_mtime && self.save_due.is_none() {
+        if self.shot.is_none() && m != self.cfg_mtime && self.save_due.is_none() {
             if let Ok(mut cfg) = config::load_checked::<Config>(&config::config_path()) {
                 self.cfg_mtime = m;
                 if !cfg.skins.is_empty() && cfg != self.cfg {
@@ -1349,6 +1389,7 @@ impl Editor {
                     if self.sel.is_some_and(|i| i >= self.skin().layers.len()) {
                         self.sel = None;
                     }
+                    self.sync_ai_server(ctx);
                 }
             }
         }
@@ -2769,6 +2810,28 @@ impl Editor {
                 {
                     open_share = true;
                 }
+                let ai_on = self.ai.server.is_some() || (self.shot.is_some() && self.cfg.ai_api.enabled);
+                let ai_label = if ai_on { "● AI API" } else { "AI API" };
+                let ai_btn = egui::Button::new(
+                    RichText::new(ai_label).color(if ai_on { Color32::from_rgb(130, 232, 165) } else { p.text }),
+                )
+                .fill(p.row.gamma_multiply(0.85))
+                .stroke(Stroke::new(
+                    1.0,
+                    if ai_on { Color32::from_rgb(76, 196, 120) } else { p.line },
+                ))
+                .corner_radius(8.0)
+                .min_size(vec2(0.0, 28.0));
+                if ui
+                    .add(ai_btn)
+                    .on_hover_text(t(
+                        "Сгенерировать локальный API-ключ для нейросети (REST API + MCP)",
+                        "Generate a local API key for AI agents (REST API + MCP)",
+                    ))
+                    .clicked()
+                {
+                    self.open_ai_modal();
+                }
             });
         });
         if open_ws {
@@ -4134,9 +4197,545 @@ impl Editor {
         }
     }
 
+    // ---- Local AI API + MCP server ----
+
+    fn open_ai_modal(&mut self) {
+        if self.cfg.ai_api.api_key.is_empty() {
+            self.cfg.ai_api.api_key = config::generate_api_key();
+        }
+        if self.cfg.ai_api.port == 0 {
+            self.cfg.ai_api.port = config::DEFAULT_AI_API_PORT;
+        }
+        self.ai.open = true;
+    }
+
+    fn sync_ai_server(&mut self, ctx: &egui::Context) {
+        if self.shot.is_some() {
+            return;
+        }
+        if !self.cfg.ai_api.enabled {
+            self.ai.server = None;
+            self.ai.error = None;
+            return;
+        }
+        if self.cfg.ai_api.api_key.is_empty() {
+            self.cfg.ai_api.api_key = config::generate_api_key();
+        }
+        let port = if self.cfg.ai_api.port == 0 {
+            config::DEFAULT_AI_API_PORT
+        } else {
+            self.cfg.ai_api.port
+        };
+        if let Some(srv) = &self.ai.server {
+            if srv.port() == port {
+                srv.update_key(self.cfg.ai_api.api_key.clone());
+                self.ai.error = None;
+                return;
+            }
+        }
+        self.ai.server = None;
+        let ctx_c = ctx.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx_c.request_repaint());
+        match AiServer::start(port, self.cfg.ai_api.api_key.clone(), self.ai.tx.clone(), wake) {
+            Ok(srv) => {
+                self.ai.server = Some(srv);
+                self.ai.error = None;
+            }
+            Err(e) => {
+                self.ai.error = Some(e);
+            }
+        }
+    }
+
+    fn receive_ai_commands(&mut self, ctx: &egui::Context) {
+        while let Ok(req) = self.ai.rx.try_recv() {
+            self.ai.last_activity = Some((req.summary.clone(), Instant::now()));
+            let result = self.handle_ai_cmd(ctx, req.cmd);
+            let _ = req.reply.send(result);
+            ctx.request_repaint();
+        }
+    }
+
+    fn handle_ai_cmd(&mut self, ctx: &egui::Context, cmd: ApiCommand) -> ai_api::ApiResult {
+        use serde_json::json;
+        match cmd {
+            ApiCommand::GetInfo => {
+                let snap_size = self.frame.as_ref().map(|f| f.snap.size).unwrap_or([1920, 1080]);
+                let zones: Vec<serde_json::Value> = ZONES
+                    .iter()
+                    .map(|z| {
+                        let rect = if *z == "window" {
+                            Some([0, 0, snap_size[0] as i32, snap_size[1] as i32])
+                        } else {
+                            self.frame.as_ref().and_then(|f| f.snap.zones.get(*z).copied())
+                        };
+                        json!({
+                            "id": z,
+                            "name": config::zone_name(z),
+                            "rect": rect,
+                        })
+                    })
+                    .collect();
+                Ok(ApiPayload::Json(json!({
+                    "app": APP_NAME,
+                    "version": update::VERSION,
+                    "live_open": self.live_open,
+                    "skin_enabled": self.cfg.enabled,
+                    "active_skin_index": self.cfg.active,
+                    "active_skin_name": self.skin().name,
+                    "snapshot_size": snap_size,
+                    "zones": zones,
+                    "fit_modes": ["cover", "contain", "free"],
+                    "note": "Colour changes update the live editor preview draft; user confirms Apply to Live."
+                })))
+            }
+            ApiCommand::ListSkins => {
+                let skins: Vec<serde_json::Value> = self
+                    .cfg
+                    .skins
+                    .iter()
+                    .enumerate()
+                    .map(|(index, s)| {
+                        json!({
+                            "index": index,
+                            "name": s.name,
+                            "layers_count": s.layers.len(),
+                            "has_draft_colors": s.draft.is_some(),
+                        })
+                    })
+                    .collect();
+                Ok(ApiPayload::Json(json!({
+                    "active": self.cfg.active,
+                    "skins": skins,
+                    "active_skin": ai_api::skin_to_json(self.skin()),
+                })))
+            }
+            ApiCommand::CreateSkin { name, switch } => {
+                let title = self.unique_name(if name.is_empty() { "AI Skin" } else { &name });
+                let mut skin = Skin::new(&title);
+                skin.colors = Colors { palette: Vec::new(), from: None, manual: false, ..self.skin().colors.clone() };
+                self.cfg.skins.push(skin);
+                let index = self.cfg.skins.len() - 1;
+                if switch {
+                    self.cfg.active = index;
+                    self.sel = None;
+                    self.drag = None;
+                }
+                Ok(ApiPayload::Json(json!({
+                    "index": index,
+                    "switched": switch,
+                    "skin": ai_api::skin_to_json(&self.cfg.skins[index]),
+                })))
+            }
+            ApiCommand::SelectSkin { index, name } => {
+                let target = if let Some(i) = index {
+                    if i < self.cfg.skins.len() { Some(i) } else { return Err((404, format!("skin index {i} out of range"))); }
+                } else if let Some(n) = name {
+                    self.cfg
+                        .skins
+                        .iter()
+                        .position(|s| s.name.eq_ignore_ascii_case(n.trim()))
+                        .ok_or_else(|| (404, format!("skin \"{n}\" not found")))
+                        .map(Some)?
+                } else {
+                    return Err((400, "provide \"index\" or \"name\"".into()));
+                };
+                if let Some(i) = target {
+                    self.cfg.active = i;
+                    self.sel = None;
+                    self.drag = None;
+                }
+                Ok(ApiPayload::Json(json!({
+                    "active": self.cfg.active,
+                    "skin": ai_api::skin_to_json(self.skin()),
+                })))
+            }
+            ApiCommand::PatchSkin { name, readable, enabled } => {
+                if let Some(n) = name {
+                    let n = n.trim();
+                    if !n.is_empty() && n != self.skin().name {
+                        let uniq = self.unique_name(n);
+                        self.skin_mut().name = uniq;
+                    }
+                }
+                if let Some(r) = readable {
+                    self.skin_mut().readable = r.clamp(0.0, 1.0);
+                }
+                if let Some(en) = enabled {
+                    self.cfg.enabled = en;
+                }
+                Ok(ApiPayload::Json(json!({
+                    "skin_enabled": self.cfg.enabled,
+                    "skin": ai_api::skin_to_json(self.skin()),
+                })))
+            }
+            ApiCommand::AddLayer { picture_path, patch, auto_colors } => {
+                let zone = patch.zone.clone().unwrap_or_else(|| "window".into());
+                let img = theme::open_image(Path::new(&picture_path)).map_err(|e| (400, e))?;
+                let aspect = self.zone_rect(&zone).map(|r| r[2] / r[3].max(1.0)).unwrap_or(2.2);
+                let mut layer = theme::suggest_layer(&img, aspect);
+                layer.picture = picture_path.clone();
+                layer.zone = zone;
+                ai_api::apply_layer_patch(&mut layer, &patch);
+                self.skin_mut().layers.push(layer);
+                let index = self.skin().layers.len() - 1;
+                if auto_colors {
+                    let fname = picture_name(&picture_path);
+                    let mut c = theme::colors_from_image(&img, Some(fname));
+                    c.manual = true;
+                    self.set_draft(c);
+                }
+                self.select(index);
+                Ok(ApiPayload::Json(json!({
+                    "index": index,
+                    "layer": ai_api::layer_to_json(index, &self.skin().layers[index]),
+                    "skin": ai_api::skin_to_json(self.skin()),
+                })))
+            }
+            ApiCommand::UpdateLayer { index, picture_path, patch, move_to, backdrop } => {
+                let len = self.skin().layers.len();
+                if index >= len {
+                    return Err((404, format!("layer index {index} out of range (count: {len})")));
+                }
+                if let Some(pic) = picture_path {
+                    self.skin_mut().layers[index].picture = pic;
+                }
+                ai_api::apply_layer_patch(&mut self.skin_mut().layers[index], &patch);
+                let mut final_idx = index;
+                if let Some(dst) = move_to {
+                    let dst = dst.min(len - 1);
+                    if dst != index {
+                        let item = self.skin_mut().layers.remove(index);
+                        self.skin_mut().layers.insert(dst, item);
+                        final_idx = dst;
+                    }
+                }
+                if let Some(bd) = backdrop {
+                    let z = self.skin().layers[final_idx].zone.clone();
+                    if z != "window" {
+                        self.skin_mut().panels.entry(z).or_default().backdrop = bd.clamp(0.0, 1.0);
+                    }
+                }
+                self.select(final_idx);
+                Ok(ApiPayload::Json(json!({
+                    "index": final_idx,
+                    "layer": ai_api::layer_to_json(final_idx, &self.skin().layers[final_idx]),
+                    "skin": ai_api::skin_to_json(self.skin()),
+                })))
+            }
+            ApiCommand::RemoveLayer { index } => {
+                if index >= self.skin().layers.len() {
+                    return Err((404, format!("layer index {index} out of range")));
+                }
+                self.remove_layer(index);
+                Ok(ApiPayload::Json(json!({ "skin": ai_api::skin_to_json(self.skin()) })))
+            }
+            ApiCommand::ClearLayers => {
+                self.skin_mut().layers.clear();
+                self.sel = None;
+                Ok(ApiPayload::Json(json!({ "skin": ai_api::skin_to_json(self.skin()) })))
+            }
+            ApiCommand::SetColors { patch } => {
+                if let Some(r) = patch.readable {
+                    self.skin_mut().readable = r.clamp(0.0, 1.0);
+                }
+                let mut c = if patch.reset_to_live {
+                    Colors { manual: true, ..Colors::default() }
+                } else {
+                    self.skin().wanted().clone()
+                };
+                if let Some(h) = patch.hue {
+                    c.hue = h;
+                    c.manual = true;
+                }
+                if let Some(t) = patch.tint {
+                    c.tint = t;
+                    c.manual = true;
+                }
+                if let Some(d) = patch.depth {
+                    c.depth = d;
+                    c.manual = true;
+                }
+                if let Some(s) = patch.saturation {
+                    c.saturation = s;
+                    c.manual = true;
+                }
+                if let Some(a1) = patch.accent1 {
+                    c.accent1 = a1;
+                    c.manual = true;
+                }
+                if let Some(a2) = patch.accent2 {
+                    c.accent2 = a2;
+                    c.manual = true;
+                }
+                self.set_draft(c);
+                Ok(ApiPayload::Json(json!({
+                    "skin": ai_api::skin_to_json(self.skin()),
+                    "note": "Preview colours updated (draft). User clicks Apply to Live to repaint Live."
+                })))
+            }
+            ApiCommand::MatchColors { layer_index } => {
+                let pic = match layer_index {
+                    Some(i) => self
+                        .skin()
+                        .layers
+                        .get(i)
+                        .map(|l| l.picture.clone())
+                        .ok_or_else(|| (404, format!("layer index {i} out of range")))?,
+                    None => self
+                        .skin()
+                        .layers
+                        .iter()
+                        .find(|l| !l.hidden)
+                        .or_else(|| self.skin().layers.first())
+                        .map(|l| l.picture.clone())
+                        .ok_or_else(|| (400, "active skin has no layers to match colours from".into()))?,
+                };
+                let img = theme::open_image(Path::new(&pic)).map_err(|e| (400, e))?;
+                let mut c = theme::colors_from_image(&img, Some(picture_name(&pic)));
+                c.manual = true;
+                self.set_draft(c);
+                Ok(ApiPayload::Json(json!({
+                    "skin": ai_api::skin_to_json(self.skin()),
+                })))
+            }
+            ApiCommand::GetPreviewPng => {
+                self.sync_preview();
+                self.render_preview(ctx, 1280.0);
+                let img = self.current_preview_image().ok_or((503, "preview renderer is not ready".into()))?;
+                let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+                let mut buf = Vec::new();
+                rgb.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                    .map_err(|e| (500, format!("PNG encode failed: {e}")))?;
+                Ok(ApiPayload::Png(buf))
+            }
+        }
+    }
+
+    fn ai_api_modal(&mut self, ctx: &egui::Context) {
+        if !self.ai.open {
+            return;
+        }
+        let p = pal();
+        let mut close = false;
+        let mut toggle_changed = false;
+        let mut rotate_key = false;
+        let mut copy_action: Option<(&'static str, String)> = None;
+
+        let port = if self.cfg.ai_api.port == 0 {
+            config::DEFAULT_AI_API_PORT
+        } else {
+            self.cfg.ai_api.port
+        };
+        let running = self.ai.server.is_some() || (self.shot.is_some() && self.cfg.ai_api.enabled);
+        let ok_green = Color32::from_rgb(108, 224, 146);
+
+        let modal = egui::Modal::new(Id::new("ai_api_modal"))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.window)
+                    .stroke(Stroke::new(1.0, p.line))
+                    .corner_radius(16.0)
+                    .inner_margin(Margin::same(22)),
+            )
+            .show(ctx, |ui| {
+                let w = 520.0;
+                ui.set_min_width(w);
+                ui.set_max_width(w);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("✦").size(20.0).strong().color(p.accent2));
+                    ui.label(RichText::new(t("AI API для нейросетей", "AI API for Agents & MCP")).size(19.0).strong().color(p.title));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon(ui, "✕", t("Закрыть", "Close")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(t(
+                        "Локальный REST API и MCP-сервер (слушает только 127.0.0.1)",
+                        "Local REST API & MCP server (strictly 127.0.0.1)",
+                    ))
+                    .small()
+                    .color(p.weak),
+                );
+                ui.add_space(10.0);
+                let (sep_r, _) = ui.allocate_exact_size(vec2(w, 2.0), Sense::hover());
+                strip(ui.painter(), sep_r, &[p.accent, p.accent2, Color32::TRANSPARENT]);
+                ui.add_space(14.0);
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.cfg.ai_api.enabled,
+                            RichText::new(t("Включить локальный AI API сервер", "Enable local AI API server")).strong().color(p.title),
+                        )
+                        .changed()
+                    {
+                        toggle_changed = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let st = if running {
+                            format!("● http://127.0.0.1:{port}")
+                        } else {
+                            t("Выключен", "Off").to_string()
+                        };
+                        ui.label(RichText::new(st).small().strong().color(if running { ok_green } else { p.weak }));
+                    });
+                });
+
+                if let Some(err) = &self.ai.error {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("{}: {err}", t("Не удалось запустить сервер", "Failed to start server")))
+                            .small()
+                            .color(Color32::from_rgb(255, 140, 120)),
+                    );
+                }
+
+                ui.add_space(12.0);
+                egui::Frame::new()
+                    .fill(p.row.gamma_multiply(0.8))
+                    .stroke(Stroke::new(1.0, p.line))
+                    .corner_radius(10.0)
+                    .inner_margin(Margin::symmetric(14, 11))
+                    .show(ui, |ui| {
+                        ui.set_width(w - 28.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(t("API-ключ (Bearer)", "API Key (Bearer)")).small().color(p.weak));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let eye_lbl = if self.ai.show_key { t("Скрыть", "Hide") } else { t("Показать", "Reveal") };
+                                if ui.add(egui::Button::new(RichText::new(eye_lbl).small().color(p.accent)).frame(false)).clicked() {
+                                    self.ai.show_key = !self.ai.show_key;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        let key = &self.cfg.ai_api.api_key;
+                        let display_key = if self.ai.show_key || key.len() < 16 {
+                            key.clone()
+                        } else {
+                            format!("{}••••••••••••••••••••{}", &key[..10], &key[key.len() - 6..])
+                        };
+                        egui::Frame::new()
+                            .fill(p.deep)
+                            .stroke(Stroke::new(1.0, p.line))
+                            .corner_radius(7.0)
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(w - 48.0);
+                                ui.add(egui::Label::new(RichText::new(display_key).monospace().color(p.title)).truncate());
+                            });
+                        ui.add_space(9.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ui.add(egui::Button::new(t("Скопировать ключ", "Copy key")).min_size(vec2(0.0, 28.0))).clicked() {
+                                copy_action = Some((t("Ключ скопирован", "API key copied"), self.cfg.ai_api.api_key.clone()));
+                            }
+                            if ui
+                                .add(egui::Button::new(t("Сгенерировать новый", "Regenerate key")).min_size(vec2(0.0, 28.0)))
+                                .on_hover_text(t("Старый ключ сразу перестанет работать", "Old key stops working immediately"))
+                                .clicked()
+                            {
+                                rotate_key = true;
+                            }
+                        });
+                    });
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let prompt_w = (w - 178.0).max(200.0);
+                    let btn = egui::Button::new(
+                        RichText::new(t("✦ Скопировать промпт для нейронки", "✦ Copy prompt for AI")).strong().color(p.on_fill),
+                    )
+                    .fill(p.fill)
+                    .corner_radius(8.0)
+                    .min_size(vec2(prompt_w, 34.0));
+                    let pr = ui.add(btn);
+                    if pr.hovered() {
+                        ui.painter().rect_stroke(pr.rect, 8.0, Stroke::new(1.5, p.title), StrokeKind::Outside);
+                    }
+                    if pr.clicked() {
+                        let prompt = ai_api::build_ai_prompt(port, &self.cfg.ai_api.api_key, lang::english());
+                        copy_action = Some((
+                            t("Промпт с ключом скопирован — просто вставь в чат нейронки!", "Prompt + key copied — paste straight into your AI!"),
+                            prompt,
+                        ));
+                    }
+                    if ui
+                        .add(egui::Button::new(t("Копировать MCP JSON", "Copy MCP JSON")).min_size(vec2(170.0, 34.0)))
+                        .on_hover_text(t("Конфиг MCP-сервера для Cursor, Claude, Antigravity", "MCP config for Cursor, Claude, Antigravity"))
+                        .clicked()
+                    {
+                        let mcp = ai_api::build_mcp_json(port, &self.cfg.ai_api.api_key);
+                        copy_action = Some((t("MCP JSON скопирован", "MCP JSON copied"), mcp));
+                    }
+                });
+
+                if let Some((msg, at)) = &self.ai.copied {
+                    if at.elapsed() < Duration::from_secs(4) {
+                        ui.add_space(7.0);
+                        ui.label(RichText::new(format!("✓ {msg}")).small().color(ok_green));
+                    }
+                }
+
+                ui.add_space(10.0);
+                egui::Frame::new()
+                    .fill(p.row.gamma_multiply(0.68))
+                    .corner_radius(10.0)
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(w - 24.0);
+                        ui.label(
+                            RichText::new(t(
+                                "Нейронка сможет сама добавлять картинки (по URL, файлу или base64), двигать и стилизовать слои, смотреть живой рендер и настраивать цвета превью. Применение темы в Ableton Live остаётся за тобой.",
+                                "Your AI agent can add pictures (by URL, file path, or base64), arrange layers, view live PNG previews, and tune interface colours. Applying themes to Ableton Live always stays under your control.",
+                            ))
+                            .small()
+                            .color(p.weak),
+                        );
+                        if let Some((summary, at)) = &self.ai.last_activity {
+                            ui.add_space(5.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "● {}: {summary} ({}s)",
+                                    t("Последний запрос", "Last request"),
+                                    at.elapsed().as_secs()
+                                ))
+                                .small()
+                                .color(p.accent2),
+                            );
+                        }
+                    });
+            });
+
+        if modal.should_close() {
+            close = true;
+        }
+        if rotate_key {
+            self.cfg.ai_api.api_key = config::generate_api_key();
+            self.sync_ai_server(ctx);
+            self.ai.copied = Some((t("Сгенерирован новый API-ключ", "Generated a fresh API key"), Instant::now()));
+        }
+        if toggle_changed {
+            self.sync_ai_server(ctx);
+        }
+        if let Some((msg, text)) = copy_action {
+            ctx.copy_text(text);
+            self.ai.copied = Some((msg, Instant::now()));
+        }
+        if close {
+            self.ai.open = false;
+        }
+    }
+
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if self.dialog.is_some()
             || self.update_open
+            || self.ai.open
             || self.ws.open
             || self.ws.share.is_some()
             || self.ws.edit.is_some()
@@ -4217,6 +4816,7 @@ impl eframe::App for Editor {
         self.receive_done();
         self.receive_update(ctx);
         self.receive_workshop(ctx);
+        self.receive_ai_commands(ctx);
         self.follow_colors(ctx);
         palette::light_selection(ctx);
         self.backdrop(ctx);
@@ -4235,6 +4835,7 @@ impl eframe::App for Editor {
         self.edit_modal(ctx);
         self.delete_modal(ctx);
         self.report_modal(ctx);
+        self.ai_api_modal(ctx);
         self.shortcuts(ctx);
         // changes made on the preview itself show in the next frame
         let skin = &self.cfg.skins[self.cfg.active];

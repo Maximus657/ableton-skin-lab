@@ -5,6 +5,7 @@
 //   AbletonSkinLab.exe --update      install the newest release from GitHub, if there is a newer one
 #![windows_subsystem = "windows"]
 
+mod ai_api;
 mod config;
 mod editor;
 mod engine;

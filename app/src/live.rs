@@ -15,8 +15,9 @@ use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VT_I4};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetMenu, GetMenuItemCount, GetMenuItemID, GetMenuStringW, GetSubMenu, GetWindow,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER, MF_BYPOSITION,
-    WM_CLOSE, WM_COMMAND,
+    GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW,
+    GWL_EXSTYLE, GW_HWNDPREV, GW_OWNER, MF_BYPOSITION, WM_CLOSE, WM_COMMAND, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
 /// Live's main window.
@@ -71,7 +72,9 @@ pub fn top_windows(pid: Option<u32>) -> Vec<HWND> {
     }
 }
 
-/// Live's main window: the top-level window of an "Ableton Live*.exe" that has a menu bar.
+/// Live's main window: the top-level unowned window of an "Ableton Live*.exe".
+/// Prefers a window with a menu bar, and falls back to the largest matching window so Live in
+/// Full Screen mode (`F11`, where Win32 hides the menu bar) is still found cleanly.
 pub fn find() -> Option<LiveWin> {
     // for testing the overlay without Live: attach to any window whose title contains this
     if let Some(t) = std::env::var_os("SKINLAB_TARGET").map(|t| t.to_string_lossy().into_owned()) {
@@ -79,23 +82,42 @@ pub fn find() -> Option<LiveWin> {
         let pid = pid_of(h);
         return Some(LiveWin { hwnd: h, pid, exe: process_exe(pid)? });
     }
+    let mut best: Option<(bool, i64, LiveWin)> = None;
     for h in top_windows(None) {
-        unsafe {
-            if GetWindow(h, GW_OWNER).is_ok() || GetMenu(h).0.is_null() {
+        let has_menu = unsafe {
+            if GetWindow(h, GW_OWNER).is_ok() {
                 continue;
             }
-        }
+            !GetMenu(h).0.is_null()
+        };
         if !window_text(h).contains("Ableton Live") {
             continue;
         }
         let pid = pid_of(h);
         let Some(exe) = process_exe(pid) else { continue };
         let name = exe.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if name.starts_with("ableton live") {
-            return Some(LiveWin { hwnd: h, pid, exe });
+        if !name.starts_with("ableton live") {
+            continue;
+        }
+        let area = frame_bounds(h)
+            .map(|r| ((r.right - r.left).max(0) as i64, (r.bottom - r.top).max(0) as i64))
+            .filter(|&(w, hh)| w >= 400 && hh >= 300)
+            .map(|(w, hh)| w * hh);
+        // When Live is minimised at startup, its menu bar still identifies the main window
+        let score_area = match area {
+            Some(a) => a,
+            None if has_menu => 1,
+            None => continue,
+        };
+        let replace = match &best {
+            None => true,
+            Some((bm, ba, _)) => (has_menu, score_area) > (*bm, *ba),
+        };
+        if replace {
+            best = Some((has_menu, score_area, LiveWin { hwnd: h, pid, exe }));
         }
     }
-    None
+    best.map(|(_, _, w)| w)
 }
 
 pub fn themes_dir(exe: &Path) -> Option<PathBuf> {
@@ -118,7 +140,75 @@ pub fn cloaked(h: HWND) -> bool {
     unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut v as *mut _ as _, 4) }.is_ok() && v != 0
 }
 
-/// Menu command of Options > Settings… (1166 in Live 12.4).
+/// True when an opaque top-level window above `live` completely covers `bounds` (e.g. a maximised
+/// browser/IDE), so we can skip GPU compositing and WGC capture until Live is visible again.
+pub fn is_occluded(live: HWND, overlay: HWND, bounds: RECT) -> bool {
+    if bounds.right <= bounds.left || bounds.bottom <= bounds.top {
+        return false;
+    }
+    let mut cur = live;
+    for _ in 0..128 {
+        let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else { break };
+        if prev.0.is_null() || prev == cur {
+            break;
+        }
+        cur = prev;
+        if cur == overlay {
+            continue;
+        }
+        unsafe {
+            if !IsWindowVisible(cur).as_bool() || IsIconic(cur).as_bool() {
+                continue;
+            }
+            let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+            if ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0) != 0 {
+                continue;
+            }
+        }
+        if cloaked(cur) {
+            continue;
+        }
+        if let Some(r) = frame_bounds(cur) {
+            if r.left <= bounds.left && r.top <= bounds.top && r.right >= bounds.right && r.bottom >= bounds.bottom {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+const SETTINGS_NAMES: [&str; 10] = [
+    "Settings",
+    "Preferences",
+    "Einstellungen",
+    "Préférences",
+    "Preferencias",
+    "Preferenze",
+    "環境設定",
+    "设置",
+    "偏好设置",
+    "Настройки",
+];
+
+fn is_settings_title(title: &str) -> bool {
+    let clean = title.trim();
+    SETTINGS_NAMES.iter().any(|&s| clean.eq_ignore_ascii_case(s) || clean == s)
+}
+
+fn is_settings_menu_item(text: &str) -> bool {
+    let clean = text.replace('&', "");
+    let clean = clean.trim();
+    SETTINGS_NAMES.iter().any(|&s| clean.starts_with(s))
+}
+
+fn matches_theme_item_name(item_name: &str, theme_name: &str) -> bool {
+    let n = item_name.trim();
+    n == theme_name
+        || n.strip_prefix(theme_name)
+            .is_some_and(|rest| rest.starts_with(',') || rest.starts_with(" ("))
+}
+
+/// Menu command of Options > Settings… (1166 in Live 12/13, localized across all Live languages).
 fn settings_command(live: HWND) -> u32 {
     unsafe {
         let bar = GetMenu(live);
@@ -131,7 +221,7 @@ fn settings_command(live: HWND) -> u32 {
                 let mut buf = [0u16; 128];
                 let n = GetMenuStringW(sub, j as u32, Some(&mut buf), MF_BYPOSITION);
                 let text = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
-                if text.starts_with("Settings") || text.starts_with("Preferences") {
+                if is_settings_menu_item(&text) {
                     return GetMenuItemID(sub, j);
                 }
             }
@@ -160,11 +250,8 @@ pub fn prefs_selected(name: &str) -> bool {
         .is_some_and(|i| bytes.get(i + pat.len()) == Some(&0))
 }
 
-fn settings_window(pid: u32) -> Option<HWND> {
-    top_windows(Some(pid)).into_iter().find(|&h| {
-        let t = window_text(h);
-        t == "Settings" || t == "Preferences"
-    })
+pub fn settings_window(pid: u32) -> Option<HWND> {
+    top_windows(Some(pid)).into_iter().find(|&h| is_settings_title(&window_text(h)))
 }
 
 fn wait_for<T>(limit: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
@@ -333,21 +420,40 @@ impl Uia {
         }
     }
 
+    /// Finds Live's Settings window regardless of UI language: first by known localized titles,
+    /// then by scanning Live's secondary windows for the internal `ThemeColorsTabButton` ID.
+    fn find_settings_window(&self, live: &LiveWin) -> Option<HWND> {
+        if let Some(h) = settings_window(live.pid) {
+            return Some(h);
+        }
+        for h in top_windows(Some(live.pid)) {
+            if h == live.hwnd {
+                continue;
+            }
+            if let Ok(el) = unsafe { self.a.ElementFromHandle(h) } {
+                if self.by_id(&el, "ThemeColorsTabButton").is_some() {
+                    return Some(h);
+                }
+            }
+        }
+        None
+    }
+
     /// Selects a theme in Live: opens Settings (its menu command, no keystrokes), picks the
     /// theme on the Theme & Colors page and closes Settings again. Returns the theme that was
     /// selected before. Live rescans its Themes folder whenever Settings opens.
     pub fn apply_theme(&self, live: &LiveWin, name: &str) -> Result<String, String> {
-        let was_open = settings_window(live.pid);
+        let was_open = self.find_settings_window(live);
         if let Some(s) = was_open {
             // an already open Settings window has not seen our new file: reopen it
             unsafe {
                 let _ = PostMessageW(Some(s), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
-            wait_for(Duration::from_millis(1500), || settings_window(live.pid).is_none().then_some(()));
+            wait_for(Duration::from_millis(1500), || self.find_settings_window(live).is_none().then_some(()));
         }
         unsafe { PostMessageW(Some(live.hwnd), WM_COMMAND, WPARAM(settings_command(live.hwnd) as usize), LPARAM(0)) }
             .map_err(|e| format!("{}: {e}", t("команда настроек", "the Settings command")))?;
-        let s = wait_for(Duration::from_secs(4), || settings_window(live.pid))
+        let s = wait_for(Duration::from_secs(4), || self.find_settings_window(live))
             .ok_or(t("окно настроек Live не открылось", "Live's Settings window did not open"))?;
         let result = self.pick_theme(live, s, name);
         std::thread::sleep(Duration::from_millis(150));
@@ -380,27 +486,32 @@ impl Uia {
             let expand = || {
                 let _ = chooser.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).and_then(|p| p.Expand());
             };
-            let a = self.a.CreatePropertyCondition(UIA_NamePropertyId, &var_str(name)).map_err(|e| e.to_string())?;
-            let b = self.a.CreatePropertyCondition(UIA_NamePropertyId, &var_str(&format!("{name}, checked"))).map_err(|e| e.to_string())?;
-            let item = self.a.CreatePropertyCondition(UIA_ControlTypePropertyId, &var_i32(UIA_MenuItemControlTypeId.0)).map_err(|e| e.to_string())?;
-            let cond = self.a.CreateAndCondition(&item,&self.a.CreateOrCondition(&a, &b).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            let item_cond = self
+                .a
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &var_i32(UIA_MenuItemControlTypeId.0))
+                .map_err(|e| e.to_string())?;
             expand();
             let t0 = Instant::now();
             let mut next = 1000;
             loop {
-                // the list is a popup window of Live's; while it is being built an element can
-                // vanish mid-search, which just means "try again"
+                // the list is a popup window of Live's; fetch all menu items in one cached query so
+                // checked suffixes work in every Live UI language (e.g. ", checked", ", aktiviert", ", coché")
                 for h in top_windows(Some(live.pid)) {
-                    if h == live.hwnd {
+                    if h == live.hwnd || h == settings {
                         continue;
                     }
                     let Ok(w) = self.a.ElementFromHandle(h) else { continue };
-                    if let Ok(item) = w.FindFirst(TreeScope_Descendants, &cond) {
-                        return item
-                            .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                            .and_then(|p| p.Invoke())
-                            .map(|_| previous)
-                            .map_err(|e| format!("{}: {e}", t("выбор темы", "picking the theme")));
+                    let Ok(arr) = w.FindAllBuildCache(TreeScope_Descendants, &item_cond, &self.cache) else { continue };
+                    for idx in 0..arr.Length().unwrap_or(0) {
+                        let Ok(item) = arr.GetElement(idx) else { continue };
+                        let item_name = item.CachedName().map(|b| b.to_string()).unwrap_or_default();
+                        if matches_theme_item_name(&item_name, name) {
+                            return item
+                                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                                .and_then(|p| p.Invoke())
+                                .map(|_| previous)
+                                .map_err(|e| format!("{}: {e}", t("выбор темы", "picking the theme")));
+                        }
                     }
                 }
                 let ms = t0.elapsed().as_millis();
@@ -419,5 +530,30 @@ impl Uia {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localized_settings_and_theme_names_match() {
+        assert!(is_settings_title("Settings"));
+        assert!(is_settings_title("Preferences"));
+        assert!(is_settings_title("Einstellungen"));
+        assert!(is_settings_title("Préférences"));
+        assert!(is_settings_title("環境設定"));
+        assert!(!is_settings_title("Untitled - Ableton Live 13 Beta"));
+
+        assert!(is_settings_menu_item("&Settings...\tCtrl+,"));
+        assert!(is_settings_menu_item("Einstellungen…"));
+
+        assert!(matches_theme_item_name("Skin Lab B", "Skin Lab B"));
+        assert!(matches_theme_item_name("Skin Lab B, checked", "Skin Lab B"));
+        assert!(matches_theme_item_name("Skin Lab B, aktiviert", "Skin Lab B"));
+        assert!(matches_theme_item_name("Skin Lab B (checked)", "Skin Lab B"));
+        assert!(!matches_theme_item_name("Skin Lab A", "Skin Lab B"));
+        assert!(!matches_theme_item_name("Skin Lab B Extra", "Skin Lab B"));
     }
 }

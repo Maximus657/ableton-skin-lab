@@ -212,6 +212,30 @@ pub fn report_skin(skin_id: &str, reason: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Downloads an image from a public HTTP(S) URL with SSRF protection, byte limit, and format check.
+pub fn download_public_image(url: &str, max_bytes: usize) -> Result<(Vec<u8>, String), String> {
+    let (_https, host, _port, path) = parse_url(url)?;
+    if is_blocked_host(&host) {
+        return Err("private or local image URLs are not allowed; use a local file path or public https URL".into());
+    }
+    let bytes = request_limited("GET", url, None, None, 25_000, max_bytes)?;
+    let fmt = image::guess_format(&bytes).map_err(|_| "downloaded URL is not a supported image (PNG/JPG/WebP/GIF/BMP)".to_string())?;
+    let ext = fmt.extensions_str().first().copied().unwrap_or("png").to_string();
+    let _ = path;
+    Ok((bytes, ext))
+}
+
+fn is_blocked_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h == "::1" || h.starts_with("fe80:") || h.starts_with("fc") || h.starts_with("fd") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast();
+    }
+    false
+}
+
 fn build_multipart(fields: &[(&str, &str)], files: &[(&str, &str, &str, &[u8])]) -> (String, Vec<u8>) {
     let boundary = format!("----SkinLabBoundary{:016x}", config::fnv(fields.first().map(|f| f.1.as_bytes()).unwrap_or(b"skin")) ^ std::process::id() as u64);
     let mut out = Vec::new();
@@ -270,6 +294,17 @@ impl Drop for Handle {
 }
 
 fn request(method: &str, url: &str, content_type: Option<&str>, body: Option<&[u8]>, timeout_ms: i32) -> Result<Vec<u8>, String> {
+    request_limited(method, url, content_type, body, timeout_ms, 64 * 1024 * 1024)
+}
+
+fn request_limited(
+    method: &str,
+    url: &str,
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+    timeout_ms: i32,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let (https, host, port, path) = parse_url(url)?;
     let fail = |what: &str| format!("{what}: {}", windows::core::Error::from_win32());
     unsafe {
@@ -329,6 +364,9 @@ fn request(method: &str, url: &str, content_type: Option<&str>, body: Option<&[u
             WinHttpQueryDataAvailable(req.0, &mut avail).map_err(|e| e.to_string())?;
             if avail == 0 {
                 break;
+            }
+            if out.len().saturating_add(avail as usize) > max_bytes {
+                return Err(format!("response exceeds {} MB limit", max_bytes / (1024 * 1024)));
             }
             let start = out.len();
             out.resize(start + avail as usize, 0);

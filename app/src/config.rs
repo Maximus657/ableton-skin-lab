@@ -187,6 +187,24 @@ impl Skin {
     }
 }
 
+/// Default localhost port for the optional AI REST + MCP server.
+pub const DEFAULT_AI_API_PORT: u16 = 47831;
+
+/// Settings for the local AI control API (strictly bound to 127.0.0.1).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct AiApiConfig {
+    pub enabled: bool,
+    pub port: u16,
+    pub api_key: String,
+}
+
+impl Default for AiApiConfig {
+    fn default() -> Self {
+        AiApiConfig { enabled: false, port: DEFAULT_AI_API_PORT, api_key: String::new() }
+    }
+}
+
 /// Written by the editor (and the tray menu), read by the engine.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
@@ -202,6 +220,8 @@ pub struct Config {
     pub favorites: Vec<String>,
     /// Per-skin secret owner tokens returned on Workshop upload (skin_id -> token)
     pub owned_skins: BTreeMap<String, String>,
+    /// Optional local AI API + MCP server settings
+    pub ai_api: AiApiConfig,
 }
 
 impl Default for Config {
@@ -214,6 +234,7 @@ impl Default for Config {
             author: String::new(),
             favorites: Vec::new(),
             owned_skins: BTreeMap::new(),
+            ai_api: AiApiConfig::default(),
         }
     }
 }
@@ -304,6 +325,36 @@ pub fn install_id() -> String {
     let id = format!("{:016x}{:016x}", r(), r());
     let _ = std::fs::write(&path, &id);
     id
+}
+
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(h_algorithm: *mut core::ffi::c_void, pb_buffer: *mut u8, cb_buffer: u32, dw_flags: u32) -> i32;
+}
+
+/// Cryptographically random API key (`asl_` + 48 lowercase hex chars = 192 bits of entropy)
+/// generated via Windows CNG `BCryptGenRandom`.
+pub fn generate_api_key() -> String {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let mut bytes = [0u8; 24];
+    let status = unsafe { BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), bytes.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if status != 0 {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        for chunk in bytes.chunks_mut(8) {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0));
+            let v = h.finish().to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+    }
+    let mut out = String::with_capacity(4 + bytes.len() * 2);
+    out.push_str("asl_");
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 #[derive(Debug)]
@@ -620,6 +671,7 @@ mod tests {
             author: String::new(),
             favorites: Vec::new(),
             owned_skins: BTreeMap::from([("abc123".into(), "deadbeef".into())]),
+            ai_api: AiApiConfig::default(),
         };
         save(&path, &cfg).unwrap();
         assert!(!path.with_extension(format!("{}.tmp", std::process::id())).exists());

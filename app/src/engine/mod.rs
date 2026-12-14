@@ -47,6 +47,7 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 enum ToUia {
     Live(Option<LiveWin>),
+    Active(bool),
     Poll,
     Apply(String),
 }
@@ -75,16 +76,28 @@ fn uia_thread(rx: Receiver<ToUia>, tx: Sender<FromUia>, wake: isize) {
         }
     };
     let mut live: Option<LiveWin> = None;
+    let mut active = true;
     let mut last: Option<Zones> = None;
     let mut next = Instant::now();
     loop {
         match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
             Ok(ToUia::Live(l)) => {
                 live = l;
+                active = true;
                 last = None;
                 next = Instant::now();
                 if live.is_none() {
                     send(FromUia::Zones(None));
+                }
+            }
+            Ok(ToUia::Active(on)) => {
+                if active != on {
+                    active = on;
+                    if on {
+                        next = Instant::now();
+                    } else {
+                        next = Instant::now() + Duration::from_secs(3600);
+                    }
                 }
             }
             Ok(ToUia::Poll) => next = Instant::now(),
@@ -108,6 +121,10 @@ fn uia_thread(rx: Receiver<ToUia>, tx: Sender<FromUia>, wake: isize) {
             next = Instant::now() + Duration::from_secs(3600);
             continue;
         };
+        if !active && last.is_some() {
+            next = Instant::now() + Duration::from_secs(3600);
+            continue;
+        }
         // a failed query (Live busy) keeps the last known panels
         if let Ok(z) = uia.zones(l.hwnd) {
             if Some(z) != last {
@@ -115,8 +132,12 @@ fn uia_thread(rx: Receiver<ToUia>, tx: Sender<FromUia>, wake: isize) {
                 send(FromUia::Zones(Some(z)));
             }
         }
+        if !active {
+            next = Instant::now() + Duration::from_secs(3600);
+            continue;
+        }
         let focused = live::pid_of(unsafe { GetForegroundWindow() }) == l.pid;
-        next = Instant::now() + Duration::from_millis(if focused { 250 } else { 1000 });
+        next = Instant::now() + Duration::from_millis(if focused { 650 } else { 2500 });
     }
 }
 
@@ -162,6 +183,16 @@ struct Shown {
     colors: Colors,
 }
 
+#[link(name = "user32")]
+extern "system" {
+    fn GetAsyncKeyState(vkey: i32) -> i16;
+}
+
+fn left_mouse_down() -> bool {
+    const VK_LBUTTON: i32 = 0x01;
+    unsafe { (GetAsyncKeyState(VK_LBUTTON) as u16 & 0x8000) != 0 }
+}
+
 struct Attached {
     win: LiveWin,
     cap: Option<Capture>,
@@ -177,6 +208,14 @@ struct Attached {
     ui_ready: bool,
     mismatch_since: Option<Instant>,
     sizes_logged: (u32, u32, u32, u32),
+    /// when `SIZING` was observed active, so a dropped MOVESIZEEND cannot hide the skin forever
+    sizing_since: Option<Instant>,
+    /// when Live stopped being visible/needed, for gracefully pausing WGC capture
+    hidden_since: Option<Instant>,
+    cap_retry_at: Instant,
+    uia_active: bool,
+    visible_now: bool,
+    snap_pending_since: Option<Instant>,
 }
 
 struct Engine {
@@ -295,10 +334,27 @@ impl Engine {
         }
     }
 
+    fn wait_timeout_ms(&self) -> u32 {
+        let Some(a) = &self.live else { return 1500 };
+        if self.applying.is_some()
+            || self.dirty
+            || SIZING.load(Relaxed)
+            || a.snap_pending_since.is_some()
+            || self.want_since.is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(1800))
+        {
+            return 50;
+        }
+        if a.visible_now && self.cfg.enabled && self.scene.has_pictures() {
+            250
+        } else {
+            600
+        }
+    }
+
     fn run(&mut self) {
         let mut msg = MSG::default();
         while !QUIT.load(Relaxed) {
-            let timeout = if self.live.is_some() { 50 } else { 1000 };
+            let timeout = self.wait_timeout_ms();
             unsafe {
                 MsgWaitForMultipleObjectsEx(Some(&[self.frame_event, self.wake_event]), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -353,15 +409,25 @@ impl Engine {
         self.update_overlay();
         self.manage_theme();
         if SNAPSHOT.swap(false, Relaxed) {
-            self.write_snapshot();
+            if let Some(a) = self.live.as_mut() {
+                a.snap_pending_since = Some(Instant::now());
+            }
+            self.update_overlay();
+        }
+        if self.live.as_ref().is_some_and(|a| a.snap_pending_since.is_some()) {
+            self.try_finish_snapshot();
         }
     }
 
     fn reload(&mut self) {
-        match config::load_checked::<Config>(&config::config_path()) {
-            Ok(cfg) => self.cfg = cfg,
+        let cfg = match config::load_checked::<Config>(&config::config_path()) {
+            Ok(cfg) => cfg,
             Err(_) => return,
+        };
+        if cfg == self.cfg && self.scene.built.is_some() {
+            return;
         }
+        self.cfg = cfg;
         lang::set(&self.cfg.lang);
         self.prepare();
         log!(
@@ -499,6 +565,12 @@ impl Engine {
             ui_ready: false,
             mismatch_since: None,
             sizes_logged: (0, 0, 0, 0),
+            sizing_since: None,
+            hidden_since: None,
+            cap_retry_at: Instant::now(),
+            uia_active: true,
+            visible_now: false,
+            snap_pending_since: None,
         });
         self.failures = 0;
         self.next_apply = Instant::now();
@@ -548,6 +620,25 @@ impl Engine {
             .collect()
     }
 
+    /// Finishes a pending editor snapshot once a live GPU frame is ready (or gives up after 2s).
+    fn try_finish_snapshot(&mut self) {
+        let timed_out = self
+            .live
+            .as_ref()
+            .and_then(|a| a.snap_pending_since)
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(2));
+        if self.gpu.ui_size.0 > 0 {
+            self.write_snapshot();
+            if let Some(a) = self.live.as_mut() {
+                a.snap_pending_since = None;
+            }
+        } else if timed_out {
+            if let Some(a) = self.live.as_mut() {
+                a.snap_pending_since = None;
+            }
+        }
+    }
+
     /// The raw Live frame and its panels, for the editor's preview.
     fn write_snapshot(&self) {
         let (Some(a), Some((w, h, px))) = (&self.live, self.gpu.read_frame()) else { return };
@@ -568,12 +659,25 @@ impl Engine {
         let work = self.cfg.enabled && self.scene.has_pictures() && self.scene.built.is_some();
         let Some(a) = self.live.as_mut() else { return };
         let hwnd = a.win.hwnd;
-        if let Some(cap) = a.cap.as_mut() {
-            if cap.take(&mut self.gpu).is_some() {
-                self.dirty = true;
+        let win_vis = unsafe { IsWindowVisible(hwnd).as_bool() };
+        let iconic = unsafe { IsIconic(hwnd).as_bool() };
+        let cloaked = live::cloaked(hwnd);
+
+        // Self-heal if Windows ever drops EVENT_SYSTEM_MOVESIZEEND (e.g. cancelled Aero Snap)
+        if SIZING.load(Relaxed) {
+            let since = *a.sizing_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_millis(350) && !left_mouse_down() {
+                SIZING.store(false, Relaxed);
+                MOVED.store(true, Relaxed);
+                a.sizing_since = None;
             }
+        } else {
+            a.sizing_since = None;
         }
-        if MOVED.swap(false, Relaxed) {
+
+        // Never overwrite valid bounds or poll UIA while Live is minimised (-32000, -32000)
+        let need_bounds = a.bounds.right <= a.bounds.left;
+        if (MOVED.swap(false, Relaxed) || need_bounds) && !iconic {
             if let Some(b) = live::frame_bounds(hwnd) {
                 if b != a.bounds {
                     a.bounds = b;
@@ -582,8 +686,54 @@ impl Engine {
                 }
             }
         }
+
+        let occluded = win_vis && !iconic && !cloaked && live::is_occluded(hwnd, self.overlay, a.bounds);
+        let visible = win_vis && !iconic && !cloaked && !occluded && !SIZING.load(Relaxed);
+        a.visible_now = visible;
+
+        // Pause cross-process UI Automation polling while skin is off or Live is hidden/covered
+        let want_uia = !a.ui_ready || (work && win_vis && !iconic && !cloaked && !occluded);
+        if want_uia != a.uia_active {
+            a.uia_active = want_uia;
+            let _ = self.to_uia.send(ToUia::Active(want_uia));
+        }
+
+        // Pause Windows Graphics Capture when skin is off or Live stays hidden/occluded >2s
+        let want_snap = a.snap_pending_since.is_some();
+        let need_cap = (work && visible) || (want_snap && win_vis && !iconic && !cloaked);
+        if need_cap {
+            a.hidden_since = None;
+            if a.cap.is_none() && Instant::now() >= a.cap_retry_at {
+                match Capture::new(&self.gpu.winrt, hwnd, self.frame_event) {
+                    Ok(c) => {
+                        a.cap = Some(c);
+                        self.dirty = true;
+                    }
+                    Err(e) => {
+                        log!("capture failed: {e}");
+                        a.cap_retry_at = Instant::now() + Duration::from_secs(2);
+                    }
+                }
+            }
+            if let Some(cap) = a.cap.as_mut() {
+                if cap.take(&mut self.gpu).is_some() {
+                    self.dirty = true;
+                }
+            }
+        } else {
+            let drop_now = !work
+                || a.hidden_since
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    > Duration::from_secs(2);
+            if drop_now && a.cap.is_some() {
+                a.cap = None;
+                self.gpu.forget_frame();
+            }
+        }
+
         let (fw, fh) = self.gpu.ui_size;
-        let (bw, bh) = ((a.bounds.right - a.bounds.left) as u32, (a.bounds.bottom - a.bounds.top) as u32);
+        let (bw, bh) = ((a.bounds.right - a.bounds.left).max(0) as u32, (a.bounds.bottom - a.bounds.top).max(0) as u32);
         if (fw, fh, bw, bh) != a.sizes_logged && fw > 0 {
             log!("frame {fw}x{fh}, window {bw}x{bh} at {},{}", a.bounds.left, a.bounds.top);
             a.sizes_logged = (fw, fh, bw, bh);
@@ -597,7 +747,6 @@ impl Engine {
         } else {
             a.mismatch_since = None;
         }
-        let visible = unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() } && !live::cloaked(hwnd) && !SIZING.load(Relaxed);
         let want = visible && size_ok && work;
         // asked each time: Windows also hides and shows an owned window itself, along with its owner
         let on_screen = unsafe { IsWindowVisible(self.overlay).as_bool() };
