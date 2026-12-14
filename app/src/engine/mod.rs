@@ -9,10 +9,11 @@ pub mod scene;
 use crate::config::{self, Colors, Config, Snapshot, State, APP_NAME, ENGINE_CLASS, WM_EXIT, WM_RELOAD, WM_SNAPSHOT, ZONES};
 use crate::lang::{self, t};
 use crate::live::{self, LiveWin, Uia, Zones};
-use crate::log;
+use crate::{log, update};
 use capture::Capture;
 use gpu::Gpu;
 use scene::Scene;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -218,6 +219,11 @@ struct Attached {
     snap_pending_since: Option<Instant>,
 }
 
+enum EngineUpd {
+    Ready(String, PathBuf),
+    Done,
+}
+
 struct Engine {
     cfg: Config,
     state: State,
@@ -244,19 +250,47 @@ struct Engine {
     next_gpu_check: Instant,
     /// the last frame's render error, so that a lasting one is logged once
     render_error: Option<String>,
+    /// silent background auto-updater
+    upd_tx: Sender<EngineUpd>,
+    upd_rx: Receiver<EngineUpd>,
+    updating: bool,
+    next_update_check: Instant,
+    pending_update: Option<(String, PathBuf)>,
+    restart_exe: Option<PathBuf>,
 }
 
 pub fn run() {
+    let handoff = std::env::args().any(|a| a == "--updated");
     unsafe {
-        let _mutex = CreateMutexW(None, true, w!("Local\\SkinLabEngine"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            config::notify_engine();
-            return;
-        }
+        let deadline = Instant::now() + if handoff { Duration::from_secs(5) } else { Duration::ZERO };
+        let mutex = loop {
+            match CreateMutexW(None, true, w!("Local\\SkinLabEngine")) {
+                Ok(h) if GetLastError() != ERROR_ALREADY_EXISTS => break h,
+                Ok(h) => {
+                    let _ = CloseHandle(h);
+                    if Instant::now() >= deadline {
+                        config::notify_engine();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Err(_) => return,
+            }
+        };
+        update::spawn_tidy();
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        match Engine::new() {
+        let restart = match Engine::new() {
             Ok(mut e) => e.run(),
-            Err(e) => log!("engine failed to start: {e}"),
+            Err(e) => {
+                log!("engine failed to start: {e}");
+                None
+            }
+        };
+        if !mutex.is_invalid() {
+            let _ = CloseHandle(mutex);
+        }
+        if let Some(exe) = restart {
+            config::spawn(&exe, &["--background", "--updated"]);
         }
     }
 }
@@ -290,6 +324,7 @@ impl Engine {
             let wake_event = CreateEventW(None, false, false, None)?;
             let (to_uia, rx) = channel();
             let (tx, from_uia) = channel();
+            let (upd_tx, upd_rx) = channel();
             let wake = wake_event.0 as isize;
             std::thread::spawn(move || uia_thread(rx, tx, wake));
             let fg_hook = SetWinEventHook(
@@ -325,6 +360,12 @@ impl Engine {
                 fg_hook,
                 next_gpu_check: Instant::now(),
                 render_error: None,
+                upd_tx,
+                upd_rx,
+                updating: false,
+                next_update_check: Instant::now() + Duration::from_secs(30),
+                pending_update: None,
+                restart_exe: None,
             };
             // a problem with a Live that is no longer there
             e.set_problem(None);
@@ -351,7 +392,7 @@ impl Engine {
         }
     }
 
-    fn run(&mut self) {
+    fn run(&mut self) -> Option<PathBuf> {
         let mut msg = MSG::default();
         while !QUIT.load(Relaxed) {
             let timeout = self.wait_timeout_ms();
@@ -370,6 +411,7 @@ impl Engine {
             }
         }
         self.shutdown();
+        self.restart_exe.take()
     }
 
     fn shutdown(&mut self) {
@@ -417,6 +459,65 @@ impl Engine {
         if self.live.as_ref().is_some_and(|a| a.snap_pending_since.is_some()) {
             self.try_finish_snapshot();
         }
+        self.manage_auto_update();
+    }
+
+    fn manage_auto_update(&mut self) {
+        while let Ok(msg) = self.upd_rx.try_recv() {
+            self.updating = false;
+            match msg {
+                EngineUpd::Ready(ver, exe) => {
+                    self.pending_update = Some((ver, exe));
+                }
+                EngineUpd::Done => {}
+            }
+        }
+        if let Some((ver, exe)) = self.pending_update.clone() {
+            // Never yank the exe out from under an open editor, mid-flight snapshot, or Live theme switch
+            let snap_pending = self.live.as_ref().is_some_and(|a| a.snap_pending_since.is_some());
+            if self.applying.is_none() && !snap_pending && !config::editor_open() {
+                log!("auto-update: restarting background engine into {ver}");
+                self.pending_update = None;
+                self.restart_exe = Some(exe);
+                QUIT.store(true, Relaxed);
+            }
+            return;
+        }
+        if !self.cfg.auto_update
+            || self.updating
+            || update::in_build_dir()
+            || Instant::now() < self.next_update_check
+            || config::editor_open()
+        {
+            return;
+        }
+        self.updating = true;
+        self.next_update_check = Instant::now() + update::CHECK_INTERVAL;
+        let tx = self.upd_tx.clone();
+        let wake = self.wake_event.0 as isize;
+        std::thread::spawn(move || {
+            let res = match update::check() {
+                Ok(Some(rel)) => {
+                    log!("auto-update: downloading {}", rel.version);
+                    match update::install(&rel) {
+                        Ok(exe) => EngineUpd::Ready(rel.version, exe),
+                        Err(e) => {
+                            log!("auto-update install failed: {e}");
+                            EngineUpd::Done
+                        }
+                    }
+                }
+                Ok(None) => EngineUpd::Done,
+                Err(e) => {
+                    log!("auto-update check failed: {e}");
+                    EngineUpd::Done
+                }
+            };
+            let _ = tx.send(res);
+            unsafe {
+                let _ = SetEvent(HANDLE(wake as _));
+            }
+        });
     }
 
     fn reload(&mut self) {
@@ -427,7 +528,11 @@ impl Engine {
         if cfg == self.cfg && self.scene.built.is_some() {
             return;
         }
+        let enabled_auto = !self.cfg.auto_update && cfg.auto_update;
         self.cfg = cfg;
+        if enabled_auto {
+            self.next_update_check = Instant::now();
+        }
         lang::set(&self.cfg.lang);
         self.prepare();
         log!(
@@ -948,6 +1053,7 @@ impl Engine {
             }
             let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
             item(MF_STRING | check(config::autostart()), 3, t("Запускать вместе с Windows", "Start with Windows"));
+            item(MF_STRING | check(self.cfg.auto_update), 5, t("Автообновление", "Auto-update"));
             item(MF_STRING, 4, t("Выход", "Exit"));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -964,6 +1070,13 @@ impl Engine {
                 }
                 3 => config::set_autostart(!config::autostart()),
                 4 => QUIT.store(true, Relaxed),
+                5 => {
+                    self.cfg.auto_update = !self.cfg.auto_update;
+                    if self.cfg.auto_update {
+                        self.next_update_check = Instant::now();
+                    }
+                    self.save_config();
+                }
                 i if i >= 100 && i - 100 < self.cfg.skins.len() => {
                     self.cfg.active = i - 100;
                     self.save_config();

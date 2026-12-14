@@ -5,17 +5,35 @@ use crate::config;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
+use windows::Win32::System::Threading::CreateMutexW;
 
 /// Where the releases are published.
 pub const REPO: &str = "Maximus657/ableton-skin-lab";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The exe attached to every release.
 const ASSET: &str = "AbletonSkinLab.exe";
+/// Periodic background check interval for automatic updates.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 3600);
+
+/// True when running straight out of Cargo's `target/debug` or `target/release` directory, so
+/// auto-updating never overwrites a local development build.
+pub fn in_build_dir() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    exe.parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n.eq_ignore_ascii_case("debug") || n.eq_ignore_ascii_case("release"))
+        && exe
+            .parent()
+            .and_then(Path::parent)
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+}
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -60,11 +78,43 @@ fn newer(a: &str, b: &str) -> bool {
     parse(a) > parse(b)
 }
 
+struct UpdateLock(HANDLE);
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn try_lock_update() -> Option<UpdateLock> {
+    unsafe {
+        let h = CreateMutexW(None, true, w!("Local\\SkinLabUpdating")).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(h);
+            return None;
+        }
+        Some(UpdateLock(h))
+    }
+}
+
 /// Downloads the release and swaps it in for the running exe, whose path it returns. Windows lets
 /// a running exe be renamed but not overwritten, so the old one moves aside as `<name>.old.exe`
 /// until nothing runs it any more.
 pub fn install(r: &Release) -> Result<PathBuf, String> {
+    let _lock = try_lock_update().ok_or_else(|| "another update is already in progress".to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if let Some(want) = r.sha256.as_deref() {
+        if let Ok(existing) = std::fs::read(&exe) {
+            if existing.starts_with(b"MZ") && sha256_hex(&existing) == want {
+                config::log(&format!("{} is already staged at {}", r.version, exe.display()));
+                return Ok(exe);
+            }
+        }
+    }
     let bytes = get(&r.url)?;
     if (r.size > 0 && bytes.len() as u64 != r.size)
         || !bytes.starts_with(b"MZ")
@@ -72,13 +122,25 @@ pub fn install(r: &Release) -> Result<PathBuf, String> {
     {
         return Err(format!("the download is broken ({} bytes)", bytes.len()));
     }
-    let (new, old) = (beside(&exe, "new"), beside(&exe, "old"));
+    let new = beside(&exe, "new");
     std::fs::write(&new, &bytes).map_err(|e| format!("{}: {e}", new.display()))?;
-    let _ = std::fs::remove_file(&old);
-    if let Err(e) = std::fs::rename(&exe, &old) {
-        let _ = std::fs::remove_file(&new);
-        return Err(format!("{}: {e}", exe.display()));
+    let mut moved_to = None;
+    let mut last_err = None;
+    for tag in ["old", "old2", "old3"] {
+        let old = beside(&exe, tag);
+        let _ = std::fs::remove_file(&old);
+        match std::fs::rename(&exe, &old) {
+            Ok(()) => {
+                moved_to = Some(old);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
     }
+    let Some(old) = moved_to else {
+        let _ = std::fs::remove_file(&new);
+        return Err(format!("{}: {}", exe.display(), last_err.map(|e| e.to_string()).unwrap_or_default()));
+    };
     if let Err(e) = std::fs::rename(&new, &exe) {
         let _ = std::fs::rename(&old, &exe);
         let _ = std::fs::remove_file(&new);
@@ -105,10 +167,23 @@ pub fn restart(exe: &Path, editor: bool) {
 /// nothing runs it.
 pub fn tidy() -> bool {
     let Ok(exe) = std::env::current_exe() else { return true };
-    ["old", "new"].iter().all(|tag| {
+    ["old", "old2", "old3", "new"].iter().all(|tag| {
         let p = beside(&exe, tag);
         !p.exists() || std::fs::remove_file(&p).is_ok()
     })
+}
+
+/// Retries `tidy()` in the background for up to a minute until any exiting previous process lets
+/// go of its `.old.exe`.
+pub fn spawn_tidy() {
+    std::thread::spawn(|| {
+        for _ in 0..60 {
+            if tidy() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
 }
 
 fn beside(exe: &Path, tag: &str) -> PathBuf {
@@ -138,7 +213,7 @@ fn get(url: &str) -> Result<Vec<u8>, String> {
         if session.0.is_null() {
             return Err(fail("WinHttpOpen"));
         }
-        let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
+        let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 90_000);
         let connect = Handle(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0));
         if connect.0.is_null() {
             return Err(fail(host));

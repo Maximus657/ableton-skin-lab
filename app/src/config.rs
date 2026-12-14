@@ -222,6 +222,8 @@ pub struct Config {
     pub owned_skins: BTreeMap<String, String>,
     /// Optional local AI API + MCP server settings
     pub ai_api: AiApiConfig,
+    /// Silently download and apply new GitHub releases automatically
+    pub auto_update: bool,
 }
 
 impl Default for Config {
@@ -235,6 +237,7 @@ impl Default for Config {
             favorites: Vec::new(),
             owned_skins: BTreeMap::new(),
             ai_api: AiApiConfig::default(),
+            auto_update: true,
         }
     }
 }
@@ -672,10 +675,19 @@ mod tests {
             favorites: Vec::new(),
             owned_skins: BTreeMap::from([("abc123".into(), "deadbeef".into())]),
             ai_api: AiApiConfig::default(),
+            auto_update: true,
         };
         save(&path, &cfg).unwrap();
         assert!(!path.with_extension(format!("{}.tmp", std::process::id())).exists());
         assert_eq!(load_checked::<Config>(&path).unwrap(), cfg);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn legacy_config_defaults_auto_update_to_true() {
+        let legacy: Config = serde_json::from_str(r#"{"enabled":true,"active":0,"skins":[]}"#).unwrap();
+        assert!(legacy.auto_update);
+        let disabled: Config = serde_json::from_str(r#"{"auto_update":false}"#).unwrap();
+        assert!(!disabled.auto_update);
     }
 }

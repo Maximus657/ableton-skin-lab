@@ -6,8 +6,9 @@
 //! Applying colour themes to the running Ableton Live window remains an explicit user action.
 
 use crate::config::{self, Colors, Fit, Layer, Skin, ZONES};
+use crate::package;
 use crate::update;
-use crate::workshop;
+use crate::workshop::{self, Sort, WorkshopSkin};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -55,6 +56,15 @@ pub struct ColorsPatch {
 }
 
 #[derive(Debug)]
+pub struct PreparedShare {
+    pub name: String,
+    pub author: String,
+    pub skin: Skin,
+    pub colors: Vec<[u8; 3]>,
+    pub preview_img: image::RgbaImage,
+}
+
+#[derive(Debug)]
 pub enum ApiCommand {
     GetInfo,
     ListSkins,
@@ -68,11 +78,22 @@ pub enum ApiCommand {
     SetColors { patch: ColorsPatch },
     MatchColors { layer_index: Option<usize> },
     GetPreviewPng,
+    GetWorkshopMeta,
+    PrepareWorkshopShare { name: Option<String>, author: Option<String>, skin_index: Option<usize> },
+    FinishWorkshopShare { skin_id: String, owner_token: String, author: String, skin_name: String },
+    InstallWorkshopSkin { workshop_id: Option<String>, skin: Skin },
+    GetOwnedWorkshopToken { skin_id: String },
+    FinishWorkshopEdit { skin_id: String, name: String, description: String, tags: String },
+    FinishWorkshopDelete { skin_id: String },
+    ExportSkin { path: String },
 }
 
 pub enum ApiPayload {
     Json(Value),
     Png(Vec<u8>),
+    PreparedShare(Box<PreparedShare>),
+    WorkshopMeta { author: String, owned_ids: Vec<String>, favorites: Vec<String> },
+    OwnedToken(String),
 }
 
 pub type ApiResult = Result<ApiPayload, (u16, String)>;
@@ -147,37 +168,57 @@ pub fn build_ai_prompt(port: u16, api_key: &str, english: bool) -> String {
     let base = format!("http://127.0.0.1:{port}");
     if english {
         format!(
-            "You can design my Ableton Live skin directly in Ableton Skin Lab via its local HTTP API (or MCP at {base}/mcp).\n\
+            "You can design, manage, and publish my Ableton Live skins directly in Ableton Skin Lab via its local HTTP API (or MCP at {base}/mcp).\n\
              Base URL: {base}\n\
              Header: Authorization: Bearer {api_key}\n\n\
-             Endpoints:\n\
-             - GET  /v1/info               -> Live status, snapshot dimensions, and panel zones (window, browser, lanes, tracks, device, side)\n\
-             - GET  /v1/skins              -> list skins + inspect active skin layers and colours\n\
-             - POST /v1/skins              -> create a new skin {{\"name\":\"...\",\"switch\":true}}\n\
-             - POST /v1/skin/layers        -> add picture by \"path\", \"url\", or \"base64\" + zone, fit (cover|contain|free), anchor [x,y], zoom, opacity, brightness, blur, soft, rotate (0..3), mirror, ink, ink_color, screen, auto_colors\n\
-             - PATCH /v1/skin/layers/{{i}}   -> edit any layer setting, replace image, set panel \"backdrop\", or \"move_to\"\n\
-             - DELETE /v1/skin/layers/{{i}}  -> remove layer (or DELETE /v1/skin/layers to clear all)\n\
-             - PUT  /v1/skin/colors        -> set Live preview colours (hue 0..360, tint_pct 0..100, depth 0..1, saturation 0..1, accent1/accent2 \"#rrggbb\", readable 0..1)\n\
-             - POST /v1/skin/match-colors  -> auto-match Live colours from a layer {{\"layer_index\":0}}\n\
-             - GET  /v1/preview.png        -> rendered PNG of the current Ableton Live skin so you can visually verify and refine it\n\n\
-             Workflow: inspect /v1/info first, create a new skin (unless I ask to edit the current one), place artwork thoughtfully across panels so Live's text stays legible (brightness ~0.35-0.65, readable >= 0.8), tune colours, and inspect /v1/preview.png to verify the result. I will click \"Apply to Live\" myself when happy."
+             Skin Endpoints:\n\
+             - GET    /v1/info                  -> Live status, saved author, snapshot dimensions, and panel zones (window, browser, lanes, tracks, device, side)\n\
+             - GET    /v1/skins                 -> list skins + inspect active skin layers and colours\n\
+             - POST   /v1/skins                 -> create a new skin {{\"name\":\"...\",\"switch\":true}}\n\
+             - POST   /v1/skins/select          -> switch active skin by \"index\" or \"name\"\n\
+             - PATCH  /v1/skin                  -> rename active skin, set \"readable\" (0..1) or \"enabled\"\n\
+             - POST   /v1/skin/layers           -> add picture by \"path\", \"url\", or \"base64\" + zone, fit (cover|contain|free), anchor [x,y], zoom, opacity, brightness, blur, soft, rotate (0..3), mirror, ink, ink_color, screen, auto_colors\n\
+             - PATCH  /v1/skin/layers/{{i}}       -> edit any layer setting, replace image, set panel \"backdrop\", or \"move_to\"\n\
+             - DELETE /v1/skin/layers/{{i}}       -> remove layer (or DELETE /v1/skin/layers to clear all)\n\
+             - PUT    /v1/skin/colors           -> set Live preview colours (hue 0..360, tint_pct 0..100, depth 0..1, saturation 0..1, accent1/accent2 \"#rrggbb\", readable 0..1)\n\
+             - POST   /v1/skin/match-colors     -> auto-match Live colours from a layer {{\"layer_index\":0}}\n\
+             - GET    /v1/preview.png           -> rendered PNG of the current Ableton Live skin so you can visually verify and refine it\n\
+             - POST   /v1/skin/export           -> export current skin to a local .skinlab file {{\"path\":\"...\"}}\n\
+             - POST   /v1/skins/import          -> import a local .skinlab file {{\"path\":\"...\"}}\n\n\
+             Workshop Endpoints:\n\
+             - GET    /v1/workshop?q=&sort=new  -> browse Workshop skins (sort: new|popular|liked)\n\
+             - POST   /v1/workshop/share        -> publish active skin directly to Workshop {{\"name\":\"...\",\"author\":\"...\",\"tags\":[\"...\"],\"description\":\"...\"}} (author defaults to saved author from /v1/info)\n\
+             - POST   /v1/workshop/{{id}}/install -> download & install a Workshop skin\n\
+             - PATCH  /v1/workshop/{{id}}         -> edit title, description, or tags of a skin you own\n\
+             - DELETE /v1/workshop/{{id}}         -> delete a Workshop skin you own\n\n\
+             Workflow: ALWAYS use the HTTP API / MCP for editing skins and sharing to Workshop — never click or type in the app UI. Inspect /v1/info first, create a new skin (unless I ask to edit the current one), place artwork thoughtfully across panels so Live's text stays legible (brightness ~0.35-0.65, readable >= 0.8), tune colours, and inspect /v1/preview.png to verify the result. I will click \"Apply to Live\" myself when happy."
         )
     } else {
         format!(
-            "Ты можешь оформить мой скин для Ableton Live напрямую в Ableton Skin Lab через локальный HTTP API (или MCP по адресу {base}/mcp).\n\
+            "Ты можешь создавать, редактировать и публиковать мои скины для Ableton Live напрямую в Ableton Skin Lab через локальный HTTP API (или MCP по адресу {base}/mcp).\n\
              Адрес: {base}\n\
              Заголовок: Authorization: Bearer {api_key}\n\n\
-             Эндпоинты:\n\
-             - GET  /v1/info               -> статус Live, размеры окна и панели (window, browser, lanes, tracks, device, side)\n\
-             - GET  /v1/skins              -> список скинов, слои и цвета активного скина\n\
-             - POST /v1/skins              -> создать новый скин {{\"name\":\"...\",\"switch\":true}}\n\
-             - POST /v1/skin/layers        -> добавить картинку через \"path\", \"url\" или \"base64\" + zone, fit (cover|contain|free), anchor [x,y], zoom, opacity, brightness, blur, soft, rotate (0..3), mirror, ink, ink_color, screen, auto_colors\n\
-             - PATCH /v1/skin/layers/{{i}}   -> изменить слой, заменить картинку, задать \"backdrop\" или \"move_to\"\n\
-             - DELETE /v1/skin/layers/{{i}}  -> удалить слой (или DELETE /v1/skin/layers чтобы очистить все)\n\
-             - PUT  /v1/skin/colors        -> настроить цвета превью Live (hue 0..360, tint_pct 0..100, depth 0..1, saturation 0..1, accent1/accent2 \"#rrggbb\", readable 0..1)\n\
-             - POST /v1/skin/match-colors  -> подобрать цвета интерфейса по слою {{\"layer_index\":0}}\n\
-             - GET  /v1/preview.png        -> живой рендер PNG текущего скина Ableton, чтобы визуально проверить результат\n\n\
-             Как работать: сначала посмотри /v1/info, создай новый скин (если я не просил править текущий), подбери и расставь картинки по панелям так, чтобы текст Live хорошо читался (brightness ~0.35-0.65, readable >= 0.8), настрой палитру и проверь результат через /v1/preview.png. Кнопку «Применить в Live» я нажму сам."
+             Эндпоинты редактора:\n\
+             - GET    /v1/info                  -> статус Live, сохранённый автор, размеры окна и панели (window, browser, lanes, tracks, device, side)\n\
+             - GET    /v1/skins                 -> список скинов, слои и цвета активного скина\n\
+             - POST   /v1/skins                 -> создать новый скин {{\"name\":\"...\",\"switch\":true}}\n\
+             - POST   /v1/skins/select          -> переключить активный скин по \"index\" или \"name\"\n\
+             - PATCH  /v1/skin                  -> переименовать скин, задать \"readable\" (0..1) или \"enabled\"\n\
+             - POST   /v1/skin/layers           -> добавить картинку через \"path\", \"url\" или \"base64\" + zone, fit (cover|contain|free), anchor [x,y], zoom, opacity, brightness, blur, soft, rotate (0..3), mirror, ink, ink_color, screen, auto_colors\n\
+             - PATCH  /v1/skin/layers/{{i}}       -> изменить слой, заменить картинку, задать \"backdrop\" или \"move_to\"\n\
+             - DELETE /v1/skin/layers/{{i}}       -> удалить слой (или DELETE /v1/skin/layers чтобы очистить все)\n\
+             - PUT    /v1/skin/colors           -> настроить цвета превью Live (hue 0..360, tint_pct 0..100, depth 0..1, saturation 0..1, accent1/accent2 \"#rrggbb\", readable 0..1)\n\
+             - POST   /v1/skin/match-colors     -> подобрать цвета интерфейса по слою {{\"layer_index\":0}}\n\
+             - GET    /v1/preview.png           -> живой рендер PNG текущего скина Ableton, чтобы визуально проверить результат\n\
+             - POST   /v1/skin/export           -> экспортировать текущий скин в локальный .skinlab файл {{\"path\":\"...\"}}\n\
+             - POST   /v1/skins/import          -> импортировать локальный .skinlab файл {{\"path\":\"...\"}}\n\n\
+             Эндпоинты Мастерской (Workshop):\n\
+             - GET    /v1/workshop?q=&sort=new  -> список скинов в Мастерской (sort: new|popular|liked)\n\
+             - POST   /v1/workshop/share        -> опубликовать текущий скин в Мастерскую напрямую {{\"name\":\"...\",\"author\":\"...\",\"tags\":[\"...\"],\"description\":\"...\"}} (author подставляется из настроек, если не указан)\n\
+             - POST   /v1/workshop/{{id}}/install -> скачать и установить скин из Мастерской\n\
+             - PATCH  /v1/workshop/{{id}}         -> изменить название, описание или теги своего скина в Мастерской\n\
+             - DELETE /v1/workshop/{{id}}         -> удалить свой скин из Мастерской\n\n\
+             Как работать: ВСЕГДА используй HTTP API / MCP для работы со скинами и публикации в Мастерскую — не кликай и не печатай в окне приложения. Сначала посмотри /v1/info, создай новый скин (если я не просил править текущий), расставь картинки так, чтобы текст Live хорошо читался (brightness ~0.35-0.65, readable >= 0.8), настрой палитру и проверь результат через /v1/preview.png. Кнопку «Применить в Live» я нажму сам."
         )
     }
 }
@@ -493,12 +534,52 @@ fn handle_rest(
                 Err(_) => Err((400, "invalid layer index".into())),
             }
         }
+        ("POST", "/v1/skin/export") => parse_body().and_then(|v| {
+            let out_path = v["path"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or((400, "missing \"path\"".into()))?;
+            dispatch(cmd_tx, wake, "POST /v1/skin/export", ApiCommand::ExportSkin { path: out_path.to_string() })
+        }),
+        ("POST", "/v1/skins/import") => parse_body().and_then(|v| {
+            let in_path = v["path"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or((400, "missing \"path\"".into()))?;
+            import_skin_file_flow(in_path, cmd_tx, wake)
+        }),
+        ("GET", "/v1/workshop") => {
+            let params = parse_query_params(&req.path);
+            let q = params.get("q").map(String::as_str).unwrap_or("");
+            let sort = parse_sort(params.get("sort").map(String::as_str));
+            workshop_list_flow(q, sort, cmd_tx, wake)
+        }
+        ("POST", "/v1/workshop/share") => parse_body().and_then(|v| workshop_share_flow(&v, cmd_tx, wake)),
+        ("POST", p) if p.starts_with("/v1/workshop/") && p.ends_with("/install") => {
+            let inner = &p["/v1/workshop/".len()..p.len() - "/install".len()];
+            if inner.is_empty() || inner.contains('/') {
+                Err((400, "invalid workshop skin id".into()))
+            } else {
+                workshop_install_flow(inner, cmd_tx, wake)
+            }
+        }
+        ("PATCH", p) | ("PUT", p) if p.starts_with("/v1/workshop/") => {
+            let id = &p["/v1/workshop/".len()..];
+            if id.is_empty() || id.contains('/') {
+                Err((400, "invalid workshop skin id".into()))
+            } else {
+                parse_body().and_then(|v| workshop_edit_flow(id, &v, cmd_tx, wake))
+            }
+        }
+        ("DELETE", p) if p.starts_with("/v1/workshop/") => {
+            let id = &p["/v1/workshop/".len()..];
+            if id.is_empty() || id.contains('/') {
+                Err((400, "invalid workshop skin id".into()))
+            } else {
+                workshop_delete_flow(id, cmd_tx, wake)
+            }
+        }
         _ => Err((404, format!("unknown endpoint: {} {path}", req.method))),
     };
 
     match result {
         Ok(ApiPayload::Json(v)) => write_json(stream, 200, &v),
         Ok(ApiPayload::Png(bytes)) => write_raw(stream, 200, "image/png", &bytes),
+        Ok(_) => write_json(stream, 500, &json!({"error": "unexpected internal payload"})),
         Err((code, msg)) => write_json(stream, code, &json!({"error": msg})),
     }
 }
@@ -559,6 +640,10 @@ fn handle_mcp(
                         { "type": "image", "data": base64_encode(&bytes), "mimeType": "image/png" },
                         { "type": "text", "text": format!("Rendered live Ableton Skin Lab preview ({} bytes PNG).", bytes.len()) }
                     ]
+                })),
+                Ok(_) => ok_rpc(json!({
+                    "isError": true,
+                    "content": [{ "type": "text", "text": "unexpected internal payload" }]
                 })),
                 Err((_, msg)) => ok_rpc(json!({
                     "isError": true,
@@ -625,6 +710,32 @@ fn call_mcp_tool(
             dispatch(cmd_tx, wake, "MCP set_colors", ApiCommand::SetColors { patch })
         }
         "get_preview" => dispatch(cmd_tx, wake, "MCP get_preview", ApiCommand::GetPreviewPng),
+        "export_skin" => {
+            let out_path = args["path"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or((400, "missing \"path\"".into()))?;
+            dispatch(cmd_tx, wake, "MCP export_skin", ApiCommand::ExportSkin { path: out_path.to_string() })
+        }
+        "import_skin" => {
+            let in_path = args["path"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or((400, "missing \"path\"".into()))?;
+            import_skin_file_flow(in_path, cmd_tx, wake)
+        }
+        "list_workshop" => {
+            let q = args["query"].as_str().or_else(|| args["q"].as_str()).unwrap_or("");
+            let sort = parse_sort(args["sort"].as_str());
+            workshop_list_flow(q, sort, cmd_tx, wake)
+        }
+        "share_to_workshop" => workshop_share_flow(args, cmd_tx, wake),
+        "install_workshop_skin" => {
+            let id = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or((400, "missing workshop skin \"id\"".into()))?;
+            workshop_install_flow(id, cmd_tx, wake)
+        }
+        "edit_workshop_skin" => {
+            let id = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or((400, "missing workshop skin \"id\"".into()))?;
+            workshop_edit_flow(id, args, cmd_tx, wake)
+        }
+        "delete_workshop_skin" => {
+            let id = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or((400, "missing workshop skin \"id\"".into()))?;
+            workshop_delete_flow(id, cmd_tx, wake)
+        }
         _ => Err((400, format!("unknown tool: {name}"))),
     }
 }
@@ -754,8 +865,384 @@ fn mcp_tools_schema() -> Value {
             "name": "get_preview",
             "description": "Render and return the current Ableton Live skin preview as a PNG image so you can inspect legibility and layout.",
             "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "export_skin",
+            "description": "Export the active skin (including images and preview JPEG) to a local .skinlab package file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Destination .skinlab file path" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "import_skin",
+            "description": "Import a local .skinlab package file into Ableton Skin Lab and switch to it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to a .skinlab file on disk" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "list_workshop",
+            "description": "Browse or search skins published in the Ableton Skin Lab community Workshop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional search text or tag" },
+                    "sort": { "type": "string", "enum": ["new", "popular", "liked"] }
+                }
+            }
+        },
+        {
+            "name": "share_to_workshop",
+            "description": "Package the active skin (with its live preview thumbnail) and upload it directly to the Ableton Skin Lab Workshop for moderation. Saves the owner token automatically. Never click the UI modal instead of calling this tool.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Workshop listing title (defaults to active skin name)" },
+                    "author": { "type": "string", "description": "Author nickname (defaults to saved author from get_studio_info)" },
+                    "tags": {
+                        "description": "Comma-separated tags string or array of tag strings",
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    },
+                    "description": { "type": "string", "description": "Optional short description of the skin" },
+                    "skin_index": { "type": "integer", "description": "Optional 0-based skin index to share instead of the active skin" }
+                }
+            }
+        },
+        {
+            "name": "install_workshop_skin",
+            "description": "Download, verify (SHA-256), and install a skin from the Workshop by its id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Workshop skin id from list_workshop" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "edit_workshop_skin",
+            "description": "Update the title, description, or tags of a Workshop skin owned by this Ableton Skin Lab installation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Workshop skin id" },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "tags": {
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "delete_workshop_skin",
+            "description": "Delete a Workshop skin owned by this Ableton Skin Lab installation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Workshop skin id" }
+                },
+                "required": ["id"]
+            }
         }
     ])
+}
+
+// ---- Workshop & package workflows (network I/O runs on the HTTP worker thread, never blocking the GUI) ----
+
+fn workshop_skin_to_json(s: &WorkshopSkin, owned: bool, favorited: bool) -> Value {
+    json!({
+        "id": s.id,
+        "name": s.name,
+        "author": s.author,
+        "description": s.description,
+        "tags": s.tags,
+        "colors": s.colors.iter().map(|c| rgb_to_hex(*c)).collect::<Vec<_>>(),
+        "preview_url": s.preview_url,
+        "size": s.size,
+        "downloads": s.downloads,
+        "likes": s.likes,
+        "owned": owned,
+        "favorited": favorited,
+    })
+}
+
+fn workshop_list_flow(
+    query: &str,
+    sort: Sort,
+    cmd_tx: &Sender<ApiRequest>,
+    wake: &(dyn Fn() + Send + Sync),
+) -> ApiResult {
+    let items = workshop::fetch_list(query, sort).map_err(|e| (502, e))?;
+    let (saved_author, owned_ids, favorites) = match dispatch(cmd_tx, wake, "GET /v1/workshop", ApiCommand::GetWorkshopMeta)? {
+        ApiPayload::WorkshopMeta { author, owned_ids, favorites } => (author, owned_ids, favorites),
+        _ => (String::new(), Vec::new(), Vec::new()),
+    };
+    let skins: Vec<Value> = items
+        .iter()
+        .map(|s| workshop_skin_to_json(s, owned_ids.contains(&s.id), favorites.contains(&s.id)))
+        .collect();
+    Ok(ApiPayload::Json(json!({
+        "count": skins.len(),
+        "saved_author": saved_author,
+        "owned_ids": owned_ids,
+        "skins": skins,
+    })))
+}
+
+fn workshop_share_flow(
+    args: &Value,
+    cmd_tx: &Sender<ApiRequest>,
+    wake: &(dyn Fn() + Send + Sync),
+) -> ApiResult {
+    let name = args["name"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let author = args["author"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let skin_index = args["skin_index"].as_u64().map(|n| n as usize);
+    let description = args["description"].as_str().map(|s| s.trim().to_string()).unwrap_or_default();
+    let tags = parse_tags_value(&args["tags"]).unwrap_or_default();
+
+    let prep = match dispatch(
+        cmd_tx,
+        wake,
+        "POST /v1/workshop/share",
+        ApiCommand::PrepareWorkshopShare { name, author, skin_index },
+    )? {
+        ApiPayload::PreparedShare(p) => p,
+        _ => return Err((500, "failed to prepare skin for Workshop upload".into())),
+    };
+
+    let preview_jpeg = package::encode_preview_jpeg(&prep.preview_img).map_err(|e| (500, e))?;
+    let pkg = package::export_bytes(&prep.skin, Some(&preview_jpeg)).map_err(|e| (500, e))?;
+    let (skin_id, owner_token) =
+        workshop::upload_skin(&prep.name, &prep.author, &description, &tags, &prep.colors, &pkg, &preview_jpeg)
+            .map_err(|e| (502, e))?;
+    let saved_token = !skin_id.is_empty() && !owner_token.is_empty();
+
+    let _ = dispatch(
+        cmd_tx,
+        wake,
+        "POST /v1/workshop/share (save)",
+        ApiCommand::FinishWorkshopShare {
+            skin_id: skin_id.clone(),
+            owner_token,
+            author: prep.author.clone(),
+            skin_name: prep.name.clone(),
+        },
+    )?;
+
+    Ok(ApiPayload::Json(json!({
+        "ok": true,
+        "id": skin_id,
+        "name": prep.name,
+        "author": prep.author,
+        "tags": tags,
+        "description": description,
+        "package_bytes": pkg.len(),
+        "status": "pending_moderation",
+        "owned_token_saved": saved_token,
+        "note": "Submitted to Workshop moderation; it will appear in the public Workshop once approved."
+    })))
+}
+
+fn workshop_install_flow(
+    skin_id: &str,
+    cmd_tx: &Sender<ApiRequest>,
+    wake: &(dyn Fn() + Send + Sync),
+) -> ApiResult {
+    let items = workshop::fetch_list("", Sort::New).map_err(|e| (502, e))?;
+    let item = items
+        .into_iter()
+        .find(|s| s.id == skin_id)
+        .ok_or_else(|| (404, format!("workshop skin \"{skin_id}\" not found")))?;
+    let bytes = workshop::download_skin(&item).map_err(|e| (502, e))?;
+    let skin = package::import_bytes(&bytes).map_err(|e| (500, e))?;
+    dispatch(
+        cmd_tx,
+        wake,
+        &format!("POST /v1/workshop/{skin_id}/install"),
+        ApiCommand::InstallWorkshopSkin { workshop_id: Some(skin_id.to_string()), skin },
+    )
+}
+
+fn workshop_edit_flow(
+    skin_id: &str,
+    args: &Value,
+    cmd_tx: &Sender<ApiRequest>,
+    wake: &(dyn Fn() + Send + Sync),
+) -> ApiResult {
+    let token = match dispatch(
+        cmd_tx,
+        wake,
+        &format!("PATCH /v1/workshop/{skin_id}"),
+        ApiCommand::GetOwnedWorkshopToken { skin_id: skin_id.to_string() },
+    )? {
+        ApiPayload::OwnedToken(t) => t,
+        _ => return Err((500, "failed to load owner token".into())),
+    };
+
+    let want_name = args.get("name").and_then(|v| v.as_str()).map(|s| s.trim().to_string());
+    let want_desc = args.get("description").and_then(|v| v.as_str()).map(|s| s.trim().to_string());
+    let want_tags = args.get("tags").and_then(parse_tags_value);
+
+    let (cur_name, cur_desc, cur_tags) = if want_name.is_none() || want_desc.is_none() || want_tags.is_none() {
+        let cur = workshop::fetch_list("", Sort::New)
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.id == skin_id));
+        match cur {
+            Some(c) => (c.name, c.description, c.tags),
+            None => (String::new(), String::new(), String::new()),
+        }
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+
+    let final_name = want_name.unwrap_or(cur_name);
+    if final_name.is_empty() {
+        return Err((400, "provide non-empty \"name\"".into()));
+    }
+    let final_desc = want_desc.unwrap_or(cur_desc);
+    let final_tags = want_tags.unwrap_or(cur_tags);
+
+    let (saved_name, saved_desc, saved_tags) =
+        workshop::edit_skin(skin_id, &token, &final_name, &final_desc, &final_tags).map_err(|e| (502, e))?;
+
+    dispatch(
+        cmd_tx,
+        wake,
+        &format!("PATCH /v1/workshop/{skin_id} (apply)"),
+        ApiCommand::FinishWorkshopEdit {
+            skin_id: skin_id.to_string(),
+            name: saved_name.clone(),
+            description: saved_desc.clone(),
+            tags: saved_tags.clone(),
+        },
+    )?;
+
+    Ok(ApiPayload::Json(json!({
+        "ok": true,
+        "id": skin_id,
+        "name": saved_name,
+        "description": saved_desc,
+        "tags": saved_tags,
+    })))
+}
+
+fn workshop_delete_flow(
+    skin_id: &str,
+    cmd_tx: &Sender<ApiRequest>,
+    wake: &(dyn Fn() + Send + Sync),
+) -> ApiResult {
+    let token = match dispatch(
+        cmd_tx,
+        wake,
+        &format!("DELETE /v1/workshop/{skin_id}"),
+        ApiCommand::GetOwnedWorkshopToken { skin_id: skin_id.to_string() },
+    )? {
+        ApiPayload::OwnedToken(t) => t,
+        _ => return Err((500, "failed to load owner token".into())),
+    };
+    workshop::delete_skin(skin_id, &token).map_err(|e| (502, e))?;
+    dispatch(
+        cmd_tx,
+        wake,
+        &format!("DELETE /v1/workshop/{skin_id} (apply)"),
+        ApiCommand::FinishWorkshopDelete { skin_id: skin_id.to_string() },
+    )?;
+    Ok(ApiPayload::Json(json!({
+        "ok": true,
+        "deleted_id": skin_id,
+    })))
+}
+
+fn import_skin_file_flow(
+    path: &str,
+    cmd_tx: &Sender<ApiRequest>,
+    wake: &(dyn Fn() + Send + Sync),
+) -> ApiResult {
+    let skin = package::import_file(Path::new(path)).map_err(|e| (400, e))?;
+    dispatch(
+        cmd_tx,
+        wake,
+        "POST /v1/skins/import",
+        ApiCommand::InstallWorkshopSkin { workshop_id: None, skin },
+    )
+}
+
+fn parse_tags_value(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        return Some(s.trim().to_string());
+    }
+    if let Some(arr) = v.as_array() {
+        let joined: Vec<&str> = arr.iter().filter_map(|x| x.as_str().map(str::trim)).filter(|s| !s.is_empty()).collect();
+        return Some(joined.join(", "));
+    }
+    None
+}
+
+fn parse_sort(s: Option<&str>) -> Sort {
+    match s.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "popular" | "downloads" => Sort::Popular,
+        "liked" | "top" | "likes" => Sort::Liked,
+        _ => Sort::New,
+    }
+}
+
+fn parse_query_params(raw_path: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some((_, qs)) = raw_path.split_once('?') else { return out };
+    for pair in qs.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        out.insert(percent_decode(k), percent_decode(v));
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 // ---- Dispatch, parsing & encoding helpers ----
@@ -995,6 +1482,7 @@ fn status_text(code: u16) -> &'static str {
         413 => "Payload Too Large",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         _ => "Error",
@@ -1103,6 +1591,12 @@ mod tests {
         assert_eq!(parse_rgb(&json!("#1673e4")).unwrap(), [0x16, 0x73, 0xe4]);
         assert_eq!(parse_rgb(&json!([10, 132, 255])).unwrap(), [10, 132, 255]);
         assert!(parse_rgb(&json!("nope")).is_err());
+
+        let qp = parse_query_params("/v1/workshop?q=manga+reze%20neon&sort=popular");
+        assert_eq!(qp.get("q").map(String::as_str), Some("manga reze neon"));
+        assert_eq!(qp.get("sort").map(String::as_str), Some("popular"));
+        assert_eq!(parse_tags_value(&json!(["manga", "reze", "neon"])).as_deref(), Some("manga, reze, neon"));
+        assert_eq!(parse_tags_value(&json!("  anime, purple  ")).as_deref(), Some("anime, purple"));
     }
 
     #[test]
@@ -1163,6 +1657,24 @@ mod tests {
             ),
         );
         assert!(r2.starts_with("HTTP/1.1 200 OK") && r2.contains("\"mimeType\":\"image/png\""), "mcp_preview={r2}");
+
+        let mcp_list = r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#;
+        let r3 = http_roundtrip(
+            port,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{mcp_list}",
+                mcp_list.len()
+            ),
+        );
+        assert!(
+            r3.starts_with("HTTP/1.1 200 OK")
+                && r3.contains("share_to_workshop")
+                && r3.contains("list_workshop")
+                && r3.contains("install_workshop_skin")
+                && r3.contains("edit_workshop_skin")
+                && r3.contains("delete_workshop_skin"),
+            "mcp_list={r3}"
+        );
 
         drop(srv);
         let _ = worker.join();

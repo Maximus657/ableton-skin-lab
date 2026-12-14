@@ -49,7 +49,7 @@ pub fn run(updated: bool) {
             let mut cfg = Config::default();
             cfg.skins.push(Skin::default());
             let _ = config::save(&config::config_path(), &cfg);
-            if !in_build_dir() {
+            if !update::in_build_dir() {
                 config::set_autostart(true);
             }
         }
@@ -61,14 +61,7 @@ pub fn run(updated: bool) {
             config::start_engine();
         }
         // the old exe can go once nothing runs it any more
-        std::thread::spawn(|| {
-            for _ in 0..60 {
-                if update::tidy() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        });
+        update::spawn_tidy();
     }
     let icon = egui::IconData { rgba: crate::icon::rgba(64), width: 64, height: 64 };
     let size = if shot.is_some() { [1600.0, 900.0] } else { window_size() };
@@ -120,11 +113,6 @@ fn window_size() -> [f32; 2] {
     let (w, h, dpi) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), GetDpiForSystem()) };
     let s = dpi.max(96) as f32 / 96.0;
     [(w as f32 / s * 0.82).clamp(980.0, 2300.0), (h as f32 / s * 0.8).clamp(620.0, 1150.0)]
-}
-
-/// A build in the project's `target` folder must not register itself to start with Windows.
-fn in_build_dir() -> bool {
-    std::env::current_exe().map(|p| p.components().any(|c| c.as_os_str() == "target")).unwrap_or(true)
 }
 
 fn setup_style(ctx: &egui::Context) {
@@ -460,6 +448,8 @@ struct Editor {
     update_error: Option<String>,
     update_tx: Sender<UpdMsg>,
     update_rx: Receiver<UpdMsg>,
+    next_update_check: Instant,
+    auto_update_attempted: bool,
     ws: WorkshopUi,
     ai: AiUi,
 }
@@ -580,6 +570,53 @@ fn cover_uv(size: [usize; 2], rect: Rect) -> Rect {
     }
 }
 
+/// Fits `size` completely inside `bounds` preserving aspect ratio (zero cropping).
+fn contain_rect(size: [usize; 2], bounds: Rect) -> Rect {
+    let tw = size[0].max(1) as f32;
+    let th = size[1].max(1) as f32;
+    let scale = (bounds.width() / tw).min(bounds.height() / th);
+    let w = (tw * scale).round().max(1.0);
+    let h = (th * scale).round().max(1.0);
+    Rect::from_center_size(bounds.center(), vec2(w, h))
+}
+
+/// Paints a Workshop skin preview without slicing off Ableton's left Browser or right Mixer:
+/// a softly dimmed ambient cover fills the full rounded card, and the complete uncropped skin
+/// screenshot sits cleanly inside `art_bounds` above the card's footer metadata.
+fn paint_skin_card_preview(
+    ui: &egui::Ui,
+    card_rect: Rect,
+    art_bounds: Rect,
+    tex: &TextureHandle,
+    radius: u8,
+) {
+    let p = pal();
+    let full_uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+    paint_rounded_image(ui, card_rect, tex, cover_uv(tex.size(), card_rect), CornerRadius::same(radius));
+    let veil = Color32::from_rgba_unmultiplied(p.deep.r(), p.deep.g(), p.deep.b(), 218);
+    ui.painter().rect_filled(card_rect, radius as f32, veil);
+
+    let fitted = contain_rect(tex.size(), art_bounds);
+    let touches_top = (fitted.top() - card_rect.top()).abs() <= 2.5;
+    let touches_left = (fitted.left() - card_rect.left()).abs() <= 2.5;
+    let touches_right = (card_rect.right() - fitted.right()).abs() <= 2.5;
+    let inner_r = CornerRadius {
+        nw: if touches_top && touches_left { radius } else { 10 },
+        ne: if touches_top && touches_right { radius } else { 10 },
+        sw: if touches_left { 0 } else { 10 },
+        se: if touches_right { 0 } else { 10 },
+    };
+    paint_rounded_image(ui, fitted, tex, full_uv, inner_r);
+    if !touches_left || !touches_right || !touches_top {
+        ui.painter().rect_stroke(fitted, inner_r, Stroke::new(1.0, Color32::from_white_alpha(38)), StrokeKind::Inside);
+    } else {
+        ui.painter().line_segment(
+            [pos2(card_rect.left() + 1.0, fitted.bottom()), pos2(card_rect.right() - 1.0, fitted.bottom())],
+            Stroke::new(1.0, Color32::from_white_alpha(22)),
+        );
+    }
+}
+
 fn section(ui: &mut egui::Ui, title: &str, note: Option<&str>) {
     ui.add_space(6.0);
     ui.label(RichText::new(title).size(17.0).strong().color(pal().title));
@@ -655,25 +692,6 @@ fn paint_bottom_scrim(painter: &egui::Painter, rect: Rect, radius: u8, fade_h: f
             CornerRadius { nw: 0, ne: 0, sw: radius, se: radius },
             cb,
         );
-    }
-}
-
-/// Subtle top darkening fade for floating top pills inside a rounded full-bleed card.
-fn paint_top_scrim(painter: &egui::Painter, rect: Rect, radius: u8, fade_h: f32, max_alpha: u8) {
-    let r = (radius as f32).min(rect.height() * 0.5);
-    let join_y = (rect.top() + r).min(rect.bottom());
-    let fade_bot = (rect.top() + fade_h).min(rect.bottom());
-    let ct = Color32::from_rgba_unmultiplied(11, 9, 19, max_alpha);
-    let c0 = Color32::from_rgba_unmultiplied(11, 9, 19, 0);
-    if r > 0.0 {
-        painter.rect_filled(
-            Rect::from_min_max(rect.left_top(), pos2(rect.right(), join_y)),
-            CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 },
-            ct,
-        );
-    }
-    if fade_bot > join_y {
-        v_strip(painter, Rect::from_min_max(pos2(rect.left(), join_y), pos2(rect.right(), fade_bot)), ct, c0);
     }
 }
 
@@ -889,6 +907,8 @@ impl Editor {
             update_error: None,
             update_tx,
             update_rx,
+            next_update_check: now + update::CHECK_INTERVAL,
+            auto_update_attempted: false,
             ws: WorkshopUi::new(),
             ai: AiUi::new(),
         };
@@ -919,8 +939,8 @@ impl Editor {
             if updated {
                 e.toast(format!("{} {}", t("Ableton Skin Lab обновлён до версии", "Ableton Skin Lab is updated to version"), update::VERSION));
             }
-            if !in_build_dir() {
-                e.check_update(false);
+            if !update::in_build_dir() {
+                e.check_update(false, &cc.egui_ctx);
                 let lang_code = if lang::english() { "en" } else { "ru" };
                 let tx = e.ws.tx.clone();
                 let ctx = cc.egui_ctx.clone();
@@ -1419,6 +1439,10 @@ impl Editor {
         if self.shot.is_none() && ((focused && now >= self.next_snapshot) || self.snapshot_due.is_some_and(|t| now >= t)) {
             self.ask_snapshot();
         }
+        if self.shot.is_none() && !update::in_build_dir() && now >= self.next_update_check && self.update == Upd::Idle {
+            self.next_update_check = now + update::CHECK_INTERVAL;
+            self.check_update(false, ctx);
+        }
     }
 
     /// `now_please`: right away (the window is closing)
@@ -1457,13 +1481,28 @@ impl Editor {
 
     // ---- updates ----
 
-    fn check_update(&mut self, asked: bool) {
+    fn can_auto_update_now(&self) -> bool {
+        self.shot.is_none()
+            && self.drag.is_none()
+            && self.dialog.is_none()
+            && self.ws.share.is_none()
+            && self.ws.edit.is_none()
+            && self.ws.delete.is_none()
+            && self.ws.report.is_none()
+            && self.ws.installing.is_none()
+            && !self.ai.open
+            && self.ai.server.is_none()
+    }
+
+    fn check_update(&mut self, asked: bool, ctx: &egui::Context) {
         match self.update {
             Upd::Idle => {
                 self.update = Upd::Checking(asked);
                 let tx = self.update_tx.clone();
+                let ctx = ctx.clone();
                 std::thread::spawn(move || {
                     let _ = tx.send(UpdMsg::Checked(update::check()));
+                    ctx.request_repaint();
                 });
             }
             // the check at start is still running: its answer is shown now
@@ -1472,12 +1511,14 @@ impl Editor {
         }
     }
 
-    fn install_update(&mut self, r: Release) {
+    fn install_update(&mut self, r: Release, ctx: &egui::Context) {
         self.update = Upd::Downloading;
         self.update_error = None;
         let tx = self.update_tx.clone();
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(UpdMsg::Installed(update::install(&r)));
+            ctx.request_repaint();
         });
     }
 
@@ -1490,8 +1531,21 @@ impl Editor {
                     match found {
                         Ok(Some(r)) => {
                             log!("update {} is out", r.version);
-                            self.release = Some(r);
-                            self.update_open |= asked;
+                            if self.release.as_ref().map(|prev| prev.version.as_str()) != Some(r.version.as_str()) {
+                                self.auto_update_attempted = false;
+                            }
+                            self.release = Some(r.clone());
+                            if asked {
+                                self.update_open = true;
+                            } else if self.cfg.auto_update
+                                && !update::in_build_dir()
+                                && !self.auto_update_attempted
+                                && self.can_auto_update_now()
+                            {
+                                self.auto_update_attempted = true;
+                                self.toast(format!("{} {}…", t("Скачиваю обновление", "Downloading update"), r.version));
+                                self.install_update(r, ctx);
+                            }
                         }
                         Ok(None) if asked => {
                             self.toast(format!("{} {}", t("Это последняя версия:", "This is the newest version:"), update::VERSION));
@@ -1506,9 +1560,11 @@ impl Editor {
                     self.save_if_changed(ctx, true);
                     self.update = Upd::Restarting;
                     let tx = self.update_tx.clone();
+                    let ctx = ctx.clone();
                     std::thread::spawn(move || {
                         update::restart(&exe, true);
                         let _ = tx.send(UpdMsg::Restarted);
+                        ctx.request_repaint();
                     });
                 }
                 UpdMsg::Installed(Err(e)) => {
@@ -1517,6 +1573,21 @@ impl Editor {
                     self.update_error = Some(e);
                 }
                 UpdMsg::Restarted => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
+        // Deferred auto-update: once any active dialog / AI session / drag ends, install silently
+        if self.cfg.auto_update
+            && !update::in_build_dir()
+            && !self.auto_update_attempted
+            && !self.update_open
+            && self.update == Upd::Idle
+            && self.update_error.is_none()
+            && self.can_auto_update_now()
+        {
+            if let Some(r) = self.release.clone() {
+                self.auto_update_attempted = true;
+                self.toast(format!("{} {}…", t("Скачиваю обновление", "Downloading update"), r.version));
+                self.install_update(r, ctx);
             }
         }
     }
@@ -2029,7 +2100,16 @@ impl Editor {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("✦").size(19.0).strong().color(p.accent2));
                 ui.label(RichText::new(APP_NAME).size(19.0).strong().color(p.accent));
-                if let Some(r) = &self.release {
+                if matches!(self.update, Upd::Downloading | Upd::Restarting) {
+                    ui.add_space(4.0);
+                    ui.spinner();
+                    let label = if self.update == Upd::Downloading {
+                        t("Обновляюсь…", "Updating…")
+                    } else {
+                        t("Перезапускаю…", "Restarting…")
+                    };
+                    ui.label(RichText::new(label).small().color(p.accent2));
+                } else if let Some(r) = &self.release {
                     let text = format!("⬆ {} {}", t("Обновление", "Update"), r.version);
                     let tip = t("Вышла новая версия Ableton Skin Lab", "A new version of Ableton Skin Lab is out");
                     if ui.add(primary(&text, 0.0)).on_hover_text(tip).clicked() {
@@ -2858,8 +2938,30 @@ impl Editor {
             if self.update == Upd::Checking(true) {
                 ui.spinner();
                 ui.label(RichText::new(t("Проверяю обновления…", "Checking for updates…")).small().color(dim));
+            } else if matches!(self.update, Upd::Downloading | Upd::Restarting) {
+                ui.spinner();
+                let label = if self.update == Upd::Downloading {
+                    t("Скачиваю обновление…", "Downloading update…")
+                } else {
+                    t("Перезапускаю…", "Restarting…")
+                };
+                ui.label(RichText::new(label).small().color(pal().accent2));
             } else if ui.link(RichText::new(t("Проверить обновления", "Check for updates")).small()).clicked() {
-                self.check_update(true);
+                self.check_update(true, &ui.ctx().clone());
+            }
+            ui.label(RichText::new("·").small().color(dim));
+            let prev_auto = self.cfg.auto_update;
+            ui.checkbox(&mut self.cfg.auto_update, RichText::new(t("Автообновление", "Auto-update")).small().color(dim))
+                .on_hover_text(t(
+                    "Автоматически скачивать и устанавливать новые версии Ableton Skin Lab",
+                    "Automatically download and install new versions of Ableton Skin Lab",
+                ));
+            if self.cfg.auto_update && !prev_auto {
+                self.auto_update_attempted = false;
+                self.update_error = None;
+                if self.release.is_none() && !update::in_build_dir() {
+                    self.check_update(false, &ui.ctx().clone());
+                }
             }
         });
         if let Some((msg, at)) = &self.toast {
@@ -2907,8 +3009,10 @@ impl Editor {
             close = true;
         }
         if install {
-            self.install_update(r);
+            self.auto_update_attempted = true;
+            self.install_update(r, ctx);
         } else if close {
+            self.auto_update_attempted = true;
             self.update_open = false;
             self.update_error = None;
         }
@@ -3207,11 +3311,14 @@ impl Editor {
 
                         if stack_n > 0 {
                             let right_w = (avail_w - gap - hero_w).max(240.0);
-                            let card_h = if stack_n == 2 { ((hero_h - gap) / 2.0).floor() } else { hero_h };
+                            // Always split the right stack into two wide slots so a single card
+                            // never stretches into a tall square that squashes widescreen DAW previews.
+                            let card_h = ((hero_h - gap) / 2.0).floor();
+                            let second_h = hero_h - gap - card_h;
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = gap;
                                 for (idx, item) in right_stack.iter().enumerate() {
-                                    let h = if stack_n == 2 && idx == 1 { hero_h - gap - card_h } else { card_h };
+                                    let h = if idx == 1 { second_h } else { card_h };
                                     let badge = if top_dl_id.as_deref() == Some(item.id.as_str()) {
                                         Some(t("★ ТОП СКАЧИВАНИЙ", "★ TOP DOWNLOADS"))
                                     } else if top_like_id.as_deref() == Some(item.id.as_str()) {
@@ -3220,6 +3327,51 @@ impl Editor {
                                         None
                                     };
                                     self.paint_bento_card(ui, item, vec2(right_w, h), badge, false, &mut act);
+                                }
+                                if stack_n == 1 {
+                                    let (cta_rect, cta_resp) = ui.allocate_exact_size(vec2(right_w, second_h), Sense::click());
+                                    let hovered = cta_resp.hovered();
+                                    if hovered {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    ui.painter().rect_filled(
+                                        cta_rect,
+                                        14.0,
+                                        if hovered { p.row.gamma_multiply(1.08) } else { p.deep.gamma_multiply(0.88) },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        cta_rect,
+                                        14.0,
+                                        Stroke::new(
+                                            if hovered { 1.4 } else { 1.0 },
+                                            if hovered { p.accent } else { p.line },
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+                                    ui.painter().text(
+                                        cta_rect.center() - vec2(0.0, 20.0),
+                                        egui::Align2::CENTER_CENTER,
+                                        "✦",
+                                        FontId::proportional(24.0),
+                                        p.accent2,
+                                    );
+                                    ui.painter().text(
+                                        cta_rect.center() + vec2(0.0, 6.0),
+                                        egui::Align2::CENTER_CENTER,
+                                        t("Поделиться своим скином", "Share your skin"),
+                                        FontId::proportional(15.5),
+                                        p.title,
+                                    );
+                                    ui.painter().text(
+                                        cta_rect.center() + vec2(0.0, 28.0),
+                                        egui::Align2::CENTER_CENTER,
+                                        t("Выложи пресет в Мастерскую для всех", "Publish your preset to the Workshop"),
+                                        FontId::proportional(12.0),
+                                        p.weak,
+                                    );
+                                    if cta_resp.clicked() {
+                                        do_share = true;
+                                    }
                                 }
                             });
                         }
@@ -3434,21 +3586,27 @@ impl Editor {
         );
         ui.painter().rect_filled(rect, radius as f32, p.deep);
 
+        let has_desc = !item.description.trim().is_empty();
+        let meta_h = if has_desc { 114.0 } else { 82.0 };
+        let hero_art_bounds = Rect::from_min_max(
+            pos2(rect.left() + 14.0, rect.top() + 50.0),
+            pos2(rect.right() - 14.0, (rect.bottom() - meta_h - 14.0).max(rect.top() + 170.0)),
+        );
+
         match self.ws_preview_tex(&item.id) {
             Some(tex) => {
-                paint_rounded_image(ui, rect, tex, cover_uv(tex.size(), rect), CornerRadius::same(radius));
+                paint_skin_card_preview(ui, rect, hero_art_bounds, tex, radius);
             }
             None => {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "✦", FontId::proportional(34.0), p.weak);
+                ui.painter().text(hero_art_bounds.center(), egui::Align2::CENTER_CENTER, "✦", FontId::proportional(34.0), p.weak);
             }
         }
 
-        // Smooth top & bottom rounded scrims keeping upper artwork vivid and bottom info ultra-legible
-        paint_top_scrim(ui.painter(), rect, radius, 68.0, 68);
-        paint_bottom_scrim(ui.painter(), rect, radius, (rect.height() * 0.58).clamp(180.0, 245.0), 242);
+        // Grounded bottom scrim under title/actions
+        paint_bottom_scrim(ui.painter(), rect, radius, meta_h + 24.0, 224);
 
         // Clickable middle artwork zone: single click enlarges, double click installs
-        let art_rect = Rect::from_min_max(pos2(rect.left() + 8.0, rect.top() + 50.0), pos2(rect.right() - 8.0, rect.bottom() - 134.0));
+        let art_rect = hero_art_bounds;
         let art_resp = ui.interact(art_rect, ui.make_persistent_id(("ws_hero_art", &item.id)), Sense::click());
         if art_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -3613,8 +3771,6 @@ impl Editor {
 
         // Left metadata overlay (clamped cleanly away from action buttons)
         let left_w = (rect.width() - 40.0 - actions_w - 18.0).max(200.0);
-        let has_desc = !item.description.trim().is_empty();
-        let meta_h = if has_desc { 112.0 } else { 76.0 };
         let meta_rect = Rect::from_min_max(
             pos2(rect.left() + 22.0, (rect.bottom() - 18.0 - meta_h).max(rect.top() + 56.0)),
             pos2(rect.left() + 22.0 + left_w, rect.bottom() - 18.0),
@@ -3622,20 +3778,26 @@ impl Editor {
         let mut mu = ui.new_child(UiBuilder::new().max_rect(meta_rect).layout(Layout::bottom_up(Align::LEFT)));
         mu.spacing_mut().item_spacing.y = 7.0;
 
-        // Bottom line of metadata: seamless palette ribbon + clickable #tags
+        // Bottom line of metadata: seamless palette ribbon + clickable #tags (clipped cleanly before actions)
         let tags: Vec<&str> = item.tags.split(',').map(str::trim).filter(|s| !s.is_empty()).take(4).collect();
         if !item.colors.is_empty() || !tags.is_empty() {
             mu.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
+                let max_right = meta_rect.right();
                 if !item.colors.is_empty() {
                     let (rr, _) = ui.allocate_exact_size(vec2(142.0, 10.0), Sense::hover());
                     paint_color_ribbon(ui.painter(), rr, &item.colors);
                     ui.add_space(4.0);
                 }
                 for tag in tags {
+                    let label = format!("#{tag}");
+                    let est_w = ui.painter().layout_no_wrap(label.clone(), FontId::proportional(12.0), p.text).size().x + 22.0;
+                    if ui.cursor().left() + est_w > max_right {
+                        break;
+                    }
                     let active = self.ws.query.trim().eq_ignore_ascii_case(tag);
                     let chip = egui::Button::new(
-                        RichText::new(format!("#{tag}"))
+                        RichText::new(label)
                             .small()
                             .color(if active { p.on_fill } else { Color32::from_white_alpha(230) }),
                     )
@@ -3693,17 +3855,21 @@ impl Editor {
         }
 
         ui.painter().rect_filled(card_rect, radius as f32, p.deep);
+        let art_bounds = Rect::from_min_max(
+            card_rect.min,
+            pos2(card_rect.right(), (card_rect.bottom() - 58.0).max(card_rect.top() + 80.0)),
+        );
         match self.ws_preview_tex(&item.id) {
             Some(tex) => {
-                paint_rounded_image(ui, card_rect, tex, cover_uv(tex.size(), card_rect), CornerRadius::same(radius));
+                paint_skin_card_preview(ui, card_rect, art_bounds, tex, radius);
             }
             None => {
-                ui.painter().text(card_rect.center(), egui::Align2::CENTER_CENTER, "✦", FontId::proportional(26.0), p.weak);
+                ui.painter().text(art_bounds.center(), egui::Align2::CENTER_CENTER, "✦", FontId::proportional(26.0), p.weak);
             }
         }
 
-        // Bottom rounded scrim — keeps upper 60% of artwork bright and untouched
-        paint_bottom_scrim(ui.painter(), card_rect, radius, (card_rect.height() * 0.56).clamp(92.0, 146.0), 238);
+        // Grounded bottom scrim strictly behind the 2-row metadata footer
+        paint_bottom_scrim(ui.painter(), card_rect, radius, 70.0, 232);
 
         // Optional top-left trending badge (★ ТОП СКАЧИВАНИЙ / ♥ ПОПУЛЯРНО СЕЙЧАС)
         if let Some(label) = badge {
@@ -4256,6 +4422,20 @@ impl Editor {
         }
     }
 
+    fn ensure_fresh_preview(&mut self, ctx: &egui::Context) -> Option<image::RgbaImage> {
+        self.sync_preview();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while self.frame.as_ref().is_some_and(|f| f.asked.is_some() && f.uploaded != f.asked) {
+            self.receive_done();
+            if self.frame.as_ref().is_none_or(|f| f.uploaded == f.asked) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        self.render_preview(ctx, 1280.0);
+        self.current_preview_image()
+    }
+
     fn handle_ai_cmd(&mut self, ctx: &egui::Context, cmd: ApiCommand) -> ai_api::ApiResult {
         use serde_json::json;
         match cmd {
@@ -4276,17 +4456,26 @@ impl Editor {
                         })
                     })
                     .collect();
+                let owned_ids: Vec<&str> = self
+                    .cfg
+                    .owned_skins
+                    .iter()
+                    .filter(|(_, tok)| !tok.is_empty())
+                    .map(|(id, _)| id.as_str())
+                    .collect();
                 Ok(ApiPayload::Json(json!({
                     "app": APP_NAME,
                     "version": update::VERSION,
                     "live_open": self.live_open,
                     "skin_enabled": self.cfg.enabled,
+                    "author": self.cfg.author,
+                    "owned_workshop_ids": owned_ids,
                     "active_skin_index": self.cfg.active,
                     "active_skin_name": self.skin().name,
                     "snapshot_size": snap_size,
                     "zones": zones,
                     "fit_modes": ["cover", "contain", "free"],
-                    "note": "Colour changes update the live editor preview draft; user confirms Apply to Live."
+                    "note": "Use /v1/workshop/* endpoints to browse, share, install, edit, or delete Workshop skins directly without UI automation. Colour changes update the live editor preview draft; user confirms Apply to Live."
                 })))
             }
             ApiCommand::ListSkins => {
@@ -4500,14 +4689,152 @@ impl Editor {
                 })))
             }
             ApiCommand::GetPreviewPng => {
-                self.sync_preview();
-                self.render_preview(ctx, 1280.0);
-                let img = self.current_preview_image().ok_or((503, "preview renderer is not ready".into()))?;
+                let img = self.ensure_fresh_preview(ctx).ok_or((503, "preview renderer is not ready".into()))?;
                 let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
                 let mut buf = Vec::new();
                 rgb.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
                     .map_err(|e| (500, format!("PNG encode failed: {e}")))?;
                 Ok(ApiPayload::Png(buf))
+            }
+            ApiCommand::GetWorkshopMeta => {
+                let owned_ids = self
+                    .cfg
+                    .owned_skins
+                    .iter()
+                    .filter(|(_, tok)| !tok.is_empty())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                Ok(ApiPayload::WorkshopMeta {
+                    author: self.cfg.author.clone(),
+                    owned_ids,
+                    favorites: self.cfg.favorites.clone(),
+                })
+            }
+            ApiCommand::PrepareWorkshopShare { name, author, skin_index } => {
+                if let Some(idx) = skin_index {
+                    if idx >= self.cfg.skins.len() {
+                        return Err((404, format!("skin index {idx} out of range")));
+                    }
+                    if idx != self.cfg.active {
+                        self.cfg.active = idx;
+                        self.sel = None;
+                        self.drag = None;
+                    }
+                }
+                let final_name = name
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.skin().name.trim().to_string());
+                if final_name.is_empty() {
+                    return Err((400, "provide a non-empty skin \"name\"".into()));
+                }
+                let final_author = author
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| self.cfg.author.trim().to_string());
+                if final_author.is_empty() {
+                    return Err((400, "provide \"author\" nickname (no saved author in settings yet)".into()));
+                }
+                let preview_img = self
+                    .ensure_fresh_preview(ctx)
+                    .ok_or((503, "preview renderer is not ready yet".into()))?;
+                let mut skin = self.skin().clone();
+                skin.name = final_name.clone();
+                let wanted = skin.wanted();
+                let colors: Vec<[u8; 3]> = if !wanted.palette.is_empty() {
+                    wanted.palette.iter().take(7).map(|(rgb, _)| *rgb).collect()
+                } else {
+                    vec![wanted.accent1, wanted.accent2]
+                };
+                Ok(ApiPayload::PreparedShare(Box::new(ai_api::PreparedShare {
+                    name: final_name,
+                    author: final_author,
+                    skin,
+                    colors,
+                    preview_img,
+                })))
+            }
+            ApiCommand::FinishWorkshopShare { skin_id, owner_token, author, skin_name } => {
+                if !author.is_empty() {
+                    self.cfg.author = author;
+                }
+                if !skin_id.is_empty() && !owner_token.is_empty() {
+                    self.cfg.owned_skins.insert(skin_id, owner_token);
+                }
+                if self.ws.share.as_ref().is_some_and(|d| !d.submitting) {
+                    self.ws.share = None;
+                }
+                self.save_if_changed(ctx, true);
+                self.toast(format!(
+                    "{} «{skin_name}»",
+                    t("Скин отправлен в Мастерскую на модерацию:", "Submitted to Workshop for moderation:")
+                ));
+                Ok(ApiPayload::Json(json!({ "ok": true })))
+            }
+            ApiCommand::InstallWorkshopSkin { workshop_id, skin } => {
+                let installed_name = self.install_skin(skin);
+                if let Some(id) = &workshop_id {
+                    self.ws.installed_ids.insert(id.clone());
+                }
+                self.save_if_changed(ctx, true);
+                self.toast(format!("{} «{installed_name}»", t("Установлен скин", "Installed skin")));
+                Ok(ApiPayload::Json(json!({
+                    "ok": true,
+                    "workshop_id": workshop_id,
+                    "index": self.cfg.active,
+                    "skin": ai_api::skin_to_json(self.skin()),
+                })))
+            }
+            ApiCommand::GetOwnedWorkshopToken { skin_id } => {
+                let token = self
+                    .cfg
+                    .owned_skins
+                    .get(&skin_id)
+                    .cloned()
+                    .filter(|t| !t.is_empty())
+                    .ok_or_else(|| (403, format!("skin \"{skin_id}\" is not owned by this installation")))?;
+                Ok(ApiPayload::OwnedToken(token))
+            }
+            ApiCommand::FinishWorkshopEdit { skin_id, name, description, tags } => {
+                if let Some(item) = self.ws.items.iter_mut().find(|s| s.id == skin_id) {
+                    item.name = name;
+                    item.description = description;
+                    item.tags = tags;
+                }
+                if self.ws.query.trim().is_empty() {
+                    self.ws.quick_tags = collect_top_tags(&self.ws.items);
+                }
+                self.toast(t("Изменения в Мастерской сохранены", "Workshop changes saved"));
+                Ok(ApiPayload::Json(json!({ "ok": true })))
+            }
+            ApiCommand::FinishWorkshopDelete { skin_id } => {
+                self.ws.items.retain(|s| s.id != skin_id);
+                self.cfg.owned_skins.remove(&skin_id);
+                self.cfg.favorites.retain(|x| x != &skin_id);
+                self.ws.previews.remove(&skin_id);
+                if self.ws.query.trim().is_empty() {
+                    self.ws.quick_tags = collect_top_tags(&self.ws.items);
+                    self.ws.approved_count = Some(self.ws.items.len() as u64);
+                }
+                if self.ws.selected.as_deref() == Some(skin_id.as_str()) {
+                    self.ws.selected = self.ws.items.first().map(|s| s.id.clone());
+                }
+                self.save_if_changed(ctx, true);
+                self.toast(t("Скин удалён из Мастерской", "Skin deleted from Workshop"));
+                Ok(ApiPayload::Json(json!({ "ok": true })))
+            }
+            ApiCommand::ExportSkin { path } => {
+                let dest = Path::new(&path);
+                let preview = self.ensure_fresh_preview(ctx).and_then(|img| package::encode_preview_jpeg(&img).ok());
+                package::export_file(dest, self.skin(), preview.as_deref()).map_err(|e| (400, e))?;
+                let bytes = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+                self.toast(format!("{} {}", t("Скин сохранён:", "Skin exported:"), dest.display()));
+                Ok(ApiPayload::Json(json!({
+                    "ok": true,
+                    "path": dest.display().to_string(),
+                    "bytes": bytes,
+                    "skin_name": self.skin().name,
+                })))
             }
         }
     }
