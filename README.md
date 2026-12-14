@@ -1,116 +1,161 @@
 <div align="center">
 
-<img src="docs/icon.png" width="96" height="96" alt="">
+<br>
+
+<img src="docs/icon.png" width="108" height="108" alt="Ableton Skin Lab icon">
 
 # Ableton Skin Lab
 
-**Your own pictures inside Ableton Live: art behind the browser, the arrangement and the mixer,<br>and interface colours picked from the picture.**
+**Custom artwork & cover-matched colour themes for Ableton Live.**<br>
+*Per-panel backgrounds, live Bayer-dithered studio UI, community Workshop, and built-in local AI API / MCP.*
 
-### [⬇ Download AbletonSkinLab.exe](https://github.com/Maximus657/ableton-skin-lab/releases/latest/download/AbletonSkinLab.exe)
+<br>
 
-[![Latest release](https://img.shields.io/github/v/release/Maximus657/ableton-skin-lab?style=flat-square&color=8b5cf6&label=release)](https://github.com/Maximus657/ableton-skin-lab/releases/latest)
-![Windows](https://img.shields.io/badge/Windows-10%20%C2%B7%2011-0078d4?style=flat-square)
-![Ableton Live 12](https://img.shields.io/badge/Ableton%20Live-12-222?style=flat-square)
-[![MIT](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
+[![Download AbletonSkinLab.exe](https://img.shields.io/badge/%E2%AC%87%20Download%20AbletonSkinLab.exe-f4f3ef?style=for-the-badge&logoColor=09090c)](https://github.com/Maximus657/ableton-skin-lab/releases/latest/download/AbletonSkinLab.exe)
+
+<br>
+
+[![Release](https://img.shields.io/github/v/release/Maximus657/ableton-skin-lab?style=flat-square&label=release&labelColor=0b0b0f&color=b47cff)](https://github.com/Maximus657/ableton-skin-lab/releases/latest)
+![Windows](https://img.shields.io/badge/Windows-10%20%C2%B7%2011-0b0b0f?style=flat-square&labelColor=0b0b0f&color=242430)
+![Ableton Live](https://img.shields.io/badge/Ableton%20Live-12%20%C2%B7%2013-0b0b0f?style=flat-square&labelColor=0b0b0f&color=242430)
+![AI API + MCP](https://img.shields.io/badge/Local%20AI%20API-REST%20%2B%20MCP-b8ff59?style=flat-square&labelColor=0b0b0f)
+[![MIT](https://img.shields.io/badge/license-MIT-0b0b0f?style=flat-square&labelColor=0b0b0f&color=242430)](LICENSE)
+
+<br>
 
 **English** · [Русский](README.ru.md)
 
+<br>
+
 </div>
 
-![Ableton Live with a purple manga skin](docs/screenshots/purple.webp)
+<p align="center">
+  <img src="docs/screenshots/v14-editor-en.jpg" alt="Ableton Skin Lab v1.4.0 Editor">
+</p>
 
-## What it does
+<p align="center">
+  <sub><code>v1.4.0</code> — Live skin preview, floating Swiss Void inspector, cover-matched 6-stop palette, and animated Bayer-dithered backdrop driven by your artwork.</sub>
+</p>
 
-- **A picture for every panel.** One picture behind the browser, another behind the arrangement, a third behind the devices, or one over the whole window. A picture can fill its panel, show whole, or sit anywhere as a sticker.
-- **Live stays usable.** Pictures show only where Live has an empty panel background, so clips, the grid, knobs and text stay on top and everything stays clickable. A dark rim keeps the text readable even over a light picture.
-- **Colours from the picture.** Add a picture and the interface takes its palette: the greys get its hue, the accents its brightest colours. Or set the hue, the accents, how dark and how colourful by hand.
-- **The app wears your skin.** The editor itself takes the colours of your pictures: panels, buttons, sliders and, on Windows 11, the title bar, over a soft glow made from the preview. Switch skins and it all fades to the new colours.
-- **See it first.** The editor shows your own Live window with the skin on it. Drag pictures with the mouse, resize them by the corners or with the wheel, blur, dim, rotate and mirror them.
-- **Line art and dark art.** *Lines only* turns a drawing on white paper into light chalk lines; *Black background → panel colour* melts a dark picture into Live's panels.
-- **As many skins as you like**, switched in the editor or from the tray, exported/imported as `.skinlab` files, or installed in one click from the built-in **Workshop**.
-- **Updates itself** from this page, and speaks **English and Russian**.
+---
+
+### `01` — Live Editor & Artwork Overlays
+
+Drop pictures straight onto Ableton Live's **Browser**, **Arrangement**, **Tracks & Mixer**, **Devices**, **Help panel**, or the **Whole window**. Live stays 100% interactive — artwork renders only where Live draws empty panel backgrounds, keeping clips, grids, automation, knobs, and text razor-sharp on top.
+
+- **Per-panel placement** — fill a panel, fit whole with blurred edges, or place stickers anywhere with mouse drag, corner handles, wheel zoom, blur, brightness, opacity, rotate & mirror.
+- **Line art & dark art** — *Lines only (chalk)* lifts ink drawings off white paper; *Black bg → panel colour* melts dark artwork straight into Live's panels.
+- **Cover-matched colour themes** — extracts a cohesive interface palette (`Hue`, `Grey tint`, `Darker`, `Saturation`, `Accent 1 & 2`) directly from your covers, with a dark text rim so labels stay legible over bright art.
+- **Dynamic Prism Void UI** — the editor itself wears your artwork: a smooth, cover-reactive **Bayer 4×4 pixel-dithered liquid-light wave** flows behind the preview and frosted inspector, with zero-lag window resizing and near-zero background CPU.
 
 | | |
 |:-:|:-:|
-| ![Pink skin](docs/screenshots/pink.webp) | ![Black-and-white manga skin](docs/screenshots/manga-bw.webp) |
+| ![Purple manga skin in Ableton Live](docs/screenshots/purple.webp) | ![Pink anime skin in Ableton Live](docs/screenshots/pink.webp) |
 
-![The Ableton Skin Lab editor](docs/screenshots/editor-en.webp)
-<p align="center"><sub>The editor: the pictures and their settings on the right, a preview of your Live on the left.</sub></p>
+<p align="center">
+  <sub>Real Ableton Live sessions styled with Ableton Skin Lab — clips, meters, text, and controls stay completely untouched.</sub>
+</p>
 
-| | |
-|:-:|:-:|
-| ![The editor with a pink skin](docs/screenshots/editor-pink-en.webp) | ![The editor with a black-and-white skin](docs/screenshots/editor-bw-en.webp) |
+---
 
-<p align="center"><sub>The editor takes on the colours of each skin.</sub></p>
+### `02` — Built-in Community Workshop
 
-## Getting started
+Browse, preview, and install community skins in one click — or publish your own preset directly from the editor.
 
-1. Download [**AbletonSkinLab.exe**](https://github.com/Maximus657/ableton-skin-lab/releases/latest/download/AbletonSkinLab.exe). It is a single file with no installer: put it in any folder (say `Documents\Ableton Skin Lab`) and run it.
-2. Windows may say *“Windows protected your PC”*, because the exe is not code-signed. Click **More info → Run anyway**.
-3. Open Ableton Live, and in the editor:
-   - add pictures with **+ Add picture**, by dropping files onto the window, or by double-clicking a panel in the preview;
-   - choose a panel and a fit for each picture, then move and resize it right in the preview;
-   - when you like the colours, press **Apply to Live**.
+<p align="center">
+  <img src="docs/screenshots/v14-workshop-en.jpg" alt="Ableton Skin Lab Community Workshop">
+</p>
 
-Pictures show up in Live straight away. New interface colours wait for **Apply to Live**: to switch its theme, Live comes to the front with its Settings for a moment.
+- **Uncropped full-window previews** — every card shows the entire Ableton layout (Browser through Mixer) with palette ribbons, tags, likes, and download counters.
+- **Verified `.skinlab` packages** — SHA-256 verified downloads, portable local export/import, and author owner-tokens so you can edit or delete your published skins anytime.
 
-The skin stays on after you close the editor: a small part of Ableton Skin Lab lives in the tray and starts with Windows (untick **Start with Windows** if you don't want that). Untick **Skin on**, in the editor or in the tray menu, and Live goes back to its own theme.
+---
 
-## Updates
+### `03` — Local AI API & Built-in MCP Server
 
-When the editor starts, it looks here for a newer release. If there is one, an **⬆ Update** button appears at the top: it downloads the new version, puts it in place of the old exe and restarts. **Check for updates** at the bottom of the editor does the same on demand, and so does `AbletonSkinLab.exe --update`.
+Let your AI agent (**Claude Code**, **Cursor**, **Codex**, **Antigravity**, or custom scripts) design, refine, visually inspect, and even publish Ableton Live skins directly — no UI clicking required.
 
-## How it works
+<p align="center">
+  <img src="docs/screenshots/v14-ai-en.jpg" alt="Ableton Skin Lab Local AI API and MCP Server">
+</p>
 
-Ableton Live has no API for its interface, so Ableton Skin Lab works beside Live rather than inside it:
+- **Local-only & secure by default** — off until enabled, strictly bound to `127.0.0.1:47831`, protected with a CSPRNG `asl_...` Bearer token + constant-time verification + DNS-rebinding & Origin guards.
+- **REST + Streamable HTTP MCP (`/mcp`)** — 16 tools covering panel geometry (`/v1/info`), skins, picture layers (`path` / `url` / `base64`), colour tuning, live rendered PNG inspection (`/v1/preview.png`), `.skinlab` export/import, and full Workshop browse/share/install/edit/delete.
+- **1-click setup** — copy a ready-to-paste AI prompt or MCP JSON block straight from the **AI API** modal. Applying `.ask` themes to Live always stays under your confirmation.
 
-- **Colours.** A Live theme is an `.ask` file of about 240 colours, with no pictures. Ableton Skin Lab writes the skin's colours into a theme of its own (`Skin Lab A.ask` and `Skin Lab B.ask` in Live's `Resources\Themes` folder) and selects it in Live's Settings through Windows UI Automation.
-- **Pictures.** A transparent window that lets clicks through floats above Live and follows it. It captures Live's window with Windows Graphics Capture and, on the GPU, shows the pictures wherever Live draws the theme's empty panel background. Everything Live draws over that background stays in front.
-- **Panels.** The browser, the arrangement, the devices and the help panel are found through UI Automation, so the pictures keep their places when you resize the panels or the window.
+---
 
-Nothing is injected into Live, and none of its files change apart from those two theme files.
+### `04` — Silent Auto-Updates & Lightweight Tray Engine
 
-## Good to know
+- **Automatic updates (on by default)** — both the background tray engine and the editor check GitHub Releases every 4 hours, verify file size + PE header + **SHA-256**, atomically swap `AbletonSkinLab.exe`, and cleanly restart without flashing Live's Settings window. Toggle **Auto-update** anytime in the footer or tray menu.
+- **Ultra-low idle overhead** — pauses Windows Graphics Capture and UI Automation polling automatically whenever Ableton Live is minimized, covered, or toggled off.
+- **Full Screen (`F11`) & multi-language Live** — works cleanly across English and localized Ableton Live installations.
 
-- Tested on Windows 11 with Ableton Live 12.4 Suite in English. On older Windows 10 builds, Windows may draw a thin yellow frame around Live while the skin is on.
-- Settings, copies of your pictures and a log are in `%APPDATA%\SkinLab`. The pictures are copied there, so a skin survives the originals being moved.
-- A recording or screenshot of the whole screen shows the pictures; capturing only Live's window does not.
-- To uninstall: untick **Skin on** (Live gets its own theme back), untick **Start with Windows**, choose **Exit** in the tray menu, then delete the exe and `%APPDATA%\SkinLab`.
+---
+
+### `05` — Getting Started
+
+1. Download [**AbletonSkinLab.exe**](https://github.com/Maximus657/ableton-skin-lab/releases/latest/download/AbletonSkinLab.exe) — single portable executable, no installer needed.
+2. If Windows SmartScreen asks *(unsigned indie binary)*, click **More info → Run anyway**.
+3. Launch Ableton Live, drop your images into Ableton Skin Lab, tune placement & colours, and press **Apply to Live**.
+
+> Pictures appear in Ableton Live immediately. New interface colours wait for **Apply to Live** (Live briefly opens Settings to switch its theme). Close the editor anytime — the tray engine keeps your skin active and starts with Windows if **Autostart** is enabled.
+
+---
+
+### `06` — Under the Hood, CLI & Build
+
+Ableton Skin Lab never injects DLLs into Ableton Live and never modifies Live's binaries:
+
+| Layer | How it works |
+|---|---|
+| **Colours** | Writes your palette into two Live themes (`Skin Lab A.ask` / `Skin Lab B.ask`) in Live's `Resources\Themes` folder and selects them via Windows UI Automation. |
+| **Pictures** | Floats a click-through DirectComposition / D3D11 overlay above Live, captures Live via Windows Graphics Capture, and keys artwork strictly into empty panel backgrounds on the GPU. |
+| **Panels** | Tracks Live's Browser, Arrangement, Tracks, Devices, and Help panel rects via UI Automation so pictures stay anchored when resizing panels. |
 
 <details>
-<summary><b>Command line</b></summary>
+<summary><b>Command line flags</b></summary>
 
-| Command | What it does |
+| Command | Action |
 |---|---|
-| `AbletonSkinLab.exe` | the editor; starts the background part if it is not running |
-| `AbletonSkinLab.exe --background` | only the background part: tray icon, pictures over Live |
-| `AbletonSkinLab.exe --update` | installs the newest release, if it is newer than this one |
-| `AbletonSkinLab.exe --new-skin "Name" picture.png` | makes a skin from one picture and switches to it |
+| `AbletonSkinLab.exe` | Launch the editor (and start the background engine if not running) |
+| `AbletonSkinLab.exe --background` | Background tray engine only (renders artwork over Live) |
+| `AbletonSkinLab.exe --update` | Check GitHub Releases and install the newest version if available |
+| `AbletonSkinLab.exe --new-skin "Name" cover.png` | Create a skin from a picture and switch to it |
 
 </details>
 
 <details>
 <summary><b>Building from source</b></summary>
 
-You need [Rust](https://rustup.rs) (stable, MSVC toolchain) and the Windows 10/11 SDK, which provides the resource compiler for the icon.
+Requires [Rust](https://rustup.rs) (stable, MSVC toolchain) and the Windows 10/11 SDK.
 
 ```bash
 cd app
+cargo test
 cargo build --release
 ```
 
-The exe appears at `app/target/release/AbletonSkinLab.exe`.
+Output binary: `app/target/release/AbletonSkinLab.exe`.
 
 </details>
 
-## Author
+<details>
+<summary><b>Good to know & uninstall</b></summary>
 
-Made by musician **blueberry**: [YouTube @blueberry.4677](https://www.youtube.com/@blueberry.4677).
+- Tested on Windows 11 with Ableton Live 12 & 13 Beta. On older Windows 10 builds, Windows Graphics Capture may show a thin yellow border around Live while the overlay is active.
+- Config, copied artwork, Workshop cache, and logs live in `%APPDATA%\SkinLab`.
+- Screen recordings of the full monitor show your skin; single-window captures of Live do not.
+- **Uninstall:** switch **Skin on** off (restores Live's original theme), turn **Autostart** off, click **Exit** in the tray menu, then delete `AbletonSkinLab.exe` and `%APPDATA%\SkinLab`.
 
-The artwork in the screenshots belongs to its artists and is not part of the app: Ableton Skin Lab comes with no pictures, you bring your own.
+</details>
 
-Not affiliated with or endorsed by Ableton AG. Ableton and Live are trademarks of Ableton AG.
+---
 
-## License
+<div align="center">
 
-[MIT](LICENSE)
+Made by musician **blueberry** · [YouTube @blueberry.4677](https://www.youtube.com/@blueberry.4677) · [MIT License](LICENSE)
+
+<sub>Artwork shown in screenshots belongs to its respective artists and is not bundled with the app.<br>Not affiliated with or endorsed by Ableton AG. Ableton and Live are trademarks of Ableton AG.</sub>
+
+</div>

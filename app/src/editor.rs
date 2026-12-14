@@ -14,7 +14,7 @@ use crate::{live, log, package, theme};
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, ColorImage, CornerRadius, CursorIcon, Event, FontData, FontDefinitions,
     FontFamily, FontId, Id, Key, LayerId, Layout, Margin, Modifiers, MouseWheelUnit, Pos2, Rect, RichText, Sense,
-    Slider, Stroke, StrokeKind, TextStyle, TextureHandle, TextureOptions, UiBuilder,
+    Stroke, StrokeKind, TextStyle, TextureHandle, TextureOptions, UiBuilder,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
@@ -118,18 +118,53 @@ fn window_size() -> [f32; 2] {
 fn setup_style(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts");
-    let mut ours = Vec::new();
-    for (name, file) in [("segoe", "segoeui.ttf"), ("segoe-symbol", "seguisym.ttf")] {
+    let mut load = |name: &str, file: &str| -> bool {
         if let Ok(bytes) = std::fs::read(dir.join(file)) {
             fonts.font_data.insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
-            ours.push(name.to_string());
+            true
+        } else {
+            false
         }
+    };
+    let has_segoe = load("segoe", "segoeui.ttf");
+    let has_sym = load("segoe-symbol", "seguisym.ttf");
+    let has_italic = load("georgia-italic", "georgiai.ttf");
+    let has_mono = load("consolas", "consola.ttf");
+
+    let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+    if has_sym {
+        prop.insert(0, "segoe-symbol".into());
     }
-    // Segoe UI first, its symbols next, egui's own fonts (with the emoji) after them
-    let list = fonts.families.entry(FontFamily::Proportional).or_default();
-    for (i, name) in ours.into_iter().enumerate() {
-        list.insert(i, name);
+    if has_segoe {
+        prop.insert(0, "segoe".into());
     }
+
+    let mut italic_chain = Vec::new();
+    if has_italic {
+        italic_chain.push("georgia-italic".into());
+    }
+    if has_segoe {
+        italic_chain.push("segoe".into());
+    }
+    if has_sym {
+        italic_chain.push("segoe-symbol".into());
+    }
+    if italic_chain.is_empty() {
+        italic_chain.extend(prop.iter().cloned());
+    }
+    fonts.families.insert(FontFamily::Name("italic".into()), italic_chain);
+
+    let mono = fonts.families.entry(FontFamily::Monospace).or_default();
+    if has_sym {
+        mono.insert(0, "segoe-symbol".into());
+    }
+    if has_segoe {
+        mono.insert(0, "segoe".into());
+    }
+    if has_mono {
+        mono.insert(0, "consolas".into());
+    }
+
     ctx.set_fonts(fonts);
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|s| {
@@ -138,19 +173,27 @@ fn setup_style(ctx: &egui::Context) {
         v.window_corner_radius = CornerRadius::same(12);
         v.menu_corner_radius = CornerRadius::same(8);
         for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-            w.corner_radius = CornerRadius::same(6);
+            w.corner_radius = CornerRadius::same(7);
         }
         s.visuals = v;
         s.spacing.item_spacing = vec2(8.0, 7.0);
         s.spacing.button_padding = vec2(10.0, 4.0);
-        s.spacing.slider_width = 170.0;
-        s.spacing.interact_size.y = 24.0;
-        s.spacing.combo_width = 200.0;
-        s.text_styles.insert(TextStyle::Body, FontId::proportional(14.5));
-        s.text_styles.insert(TextStyle::Button, FontId::proportional(14.5));
-        s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
-        s.text_styles.insert(TextStyle::Heading, FontId::proportional(19.0));
+        s.spacing.slider_width = 164.0;
+        s.spacing.interact_size.y = 26.0;
+        s.spacing.combo_width = 186.0;
+        s.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
+        s.text_styles.insert(TextStyle::Button, FontId::proportional(13.5));
+        s.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
+        s.text_styles.insert(TextStyle::Heading, FontId::proportional(18.0));
     });
+}
+
+fn italic_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("italic".into()))
+}
+
+fn mono_font(size: f32) -> FontId {
+    FontId::monospace(size)
 }
 
 /// A frame of Live for the preview.
@@ -450,6 +493,7 @@ struct Editor {
     update_rx: Receiver<UpdMsg>,
     next_update_check: Instant,
     auto_update_attempted: bool,
+    brand_icon: TextureHandle,
     ws: WorkshopUi,
     ai: AiUi,
 }
@@ -617,24 +661,233 @@ fn paint_skin_card_preview(
     }
 }
 
-fn section(ui: &mut egui::Ui, title: &str, note: Option<&str>) {
-    ui.add_space(6.0);
-    ui.label(RichText::new(title).size(17.0).strong().color(pal().title));
-    if let Some(n) = note {
-        ui.label(RichText::new(n).small().color(pal().weak));
+/// Hardware-style pill toggle switch (`label` on left, sleek rounded pill on right).
+/// Uses a single exact allocation so it renders identically in both left-to-right and right-to-left rows.
+fn pill_toggle(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
+    let p = pal();
+    let col = if *value { p.text } else { p.weak };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.5), col);
+    let pill_w = 32.0;
+    let pill_h = 18.0;
+    let gap = 7.0;
+    let total_w = galley.size().x + gap + pill_w;
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(total_w, 22.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    ui.add_space(4.0);
+    if resp.clicked() {
+        *value = !*value;
+        resp.mark_changed();
+    }
+    let text_pos = pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
+    ui.painter().galley(text_pos, galley, col);
+    let pill_r = Rect::from_min_size(pos2(rect.right() - pill_w, rect.center().y - pill_h * 0.5), vec2(pill_w, pill_h));
+    let r = pill_h * 0.5;
+    let bg = if *value { Color32::from_rgb(38, 39, 48) } else { p.deep };
+    let border = if resp.hovered() {
+        Color32::from_white_alpha(120)
+    } else if *value {
+        Color32::from_white_alpha(78)
+    } else {
+        p.line
+    };
+    ui.painter().rect_filled(pill_r, r, bg);
+    ui.painter().rect_stroke(pill_r, r, Stroke::new(1.0, border), StrokeKind::Inside);
+    let knob_x = if *value { pill_r.right() - r } else { pill_r.left() + r };
+    let knob_col = if *value { Color32::from_rgb(246, 246, 250) } else { Color32::from_rgb(104, 104, 118) };
+    ui.painter().circle_filled(pos2(knob_x, pill_r.center().y), r - 3.5, knob_col);
+    resp
 }
 
-/// A main button, in the skin's accent. Its light rim on hover shows on a bright accent too.
+/// Swiss numbered section header (`01  Pictures` + optional Georgia Italic subtitle).
+fn swiss_section(ui: &mut egui::Ui, num: &str, title: &str, italic_sub: Option<&str>) {
+    let p = pal();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(RichText::new(num).font(mono_font(13.0)).color(p.weak));
+        ui.label(RichText::new(title).size(15.0).strong().color(p.title));
+    });
+    if let Some(sub) = italic_sub {
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(RichText::new(sub).font(italic_font(12.0)).color(p.weak));
+        });
+    }
+    ui.add_space(7.0);
+}
+
+fn swiss_divider(ui: &mut egui::Ui) {
+    ui.add_space(10.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment([pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], Stroke::new(1.0, pal().line));
+    ui.add_space(10.0);
+}
+
+/// Precision thin-track hardware slider matching the Prism Studio aesthetic:
+/// left label + bright numeric readout, right thin 2.5px track (or rainbow spectrum for Hue)
+/// with a crisp dark-centered white-ring circular thumb.
+fn prism_slider(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    value_text: String,
+    val: &mut f32,
+    range: RangeInclusive<f32>,
+    rainbow: bool,
+) -> bool {
+    let p = pal();
+    let (lo, hi) = (*range.start(), *range.end());
+    let span = (hi - lo).max(1e-6);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let total_w = ui.available_width();
+        let label_w = (total_w * 0.42).clamp(112.0, 152.0);
+        ui.allocate_ui_with_layout(vec2(label_w, 24.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new(label).size(12.5).color(p.weak));
+            ui.label(RichText::new(value_text).size(12.5).strong().color(p.strong));
+        });
+        let track_w = (ui.available_width()).max(72.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(track_w, 24.0), Sense::click_and_drag());
+        let id = ui.make_persistent_id(("psl", id_salt));
+        let _ = id;
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let pad = 7.0;
+        let x0 = rect.left() + pad;
+        let x1 = (rect.right() - pad).max(x0 + 1.0);
+        if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
+            let px = resp.interact_pointer_pos().unwrap().x;
+            let t = ((px - x0) / (x1 - x0)).clamp(0.0, 1.0);
+            let next = lo + t * span;
+            if (next - *val).abs() > 1e-4 {
+                *val = next;
+                changed = true;
+            }
+        }
+        let t = ((*val - lo) / span).clamp(0.0, 1.0);
+        let knob_x = x0 + t * (x1 - x0);
+        let cy = rect.center().y;
+        let track_h = if rainbow { 3.0 } else { 2.0 };
+        let full_track = Rect::from_min_max(pos2(x0, cy - track_h * 0.5), pos2(x1, cy + track_h * 0.5));
+        if rainbow {
+            const STOPS: [Color32; 7] = [
+                Color32::from_rgb(255, 68, 68),
+                Color32::from_rgb(255, 200, 56),
+                Color32::from_rgb(76, 224, 112),
+                Color32::from_rgb(56, 214, 240),
+                Color32::from_rgb(66, 118, 255),
+                Color32::from_rgb(198, 86, 255),
+                Color32::from_rgb(255, 68, 128),
+            ];
+            strip(ui.painter(), full_track, &STOPS);
+        } else {
+            ui.painter().rect_filled(full_track, 1.0, Color32::from_rgb(46, 46, 58));
+            let active_track = Rect::from_min_max(pos2(x0, cy - track_h * 0.5), pos2(knob_x, cy + track_h * 0.5));
+            ui.painter().rect_filled(active_track, 1.0, Color32::from_rgb(218, 218, 230));
+        }
+        let hot = resp.hovered() || resp.dragged();
+        let rad = if hot { 6.6 } else { 5.8 };
+        ui.painter().circle_filled(pos2(knob_x, cy), rad, Color32::from_rgb(14, 14, 19));
+        let ring = if rainbow {
+            let [r, g, b] = theme::lch(0.76, 0.16, (*val as f64).to_radians());
+            if hot { Color32::WHITE } else { Color32::from_rgb(r, g, b) }
+        } else if hot {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(228, 228, 238)
+        };
+        ui.painter().circle_stroke(pos2(knob_x, cy), rad, Stroke::new(1.8, ring));
+    });
+    changed
+}
+
+/// Prism-style joined 6-block colour strip (`Void · Deep · Accent 1 · Ice · Accent 2 · Paper`)
+/// reflecting the skin's live theme colours.
+fn prism_palette_strip(ui: &mut egui::Ui, c: &Colors) {
+    let p = pal();
+    let [dr, dg, db] = theme::lch(0.19 * (1.0 - 0.3 * c.depth.clamp(0.0, 1.0) as f64), (c.tint as f64).max(0.025), (c.hue as f64).to_radians());
+    let (_, c1, h1) = theme::to_lch(c.accent1);
+    let [ir, ig, ib] = theme::lch(0.88, (c1 * 0.42).min(0.075), h1);
+    let stops: [(&str, Color32); 6] = [
+        ("Void", Color32::from_rgb(9, 9, 12)),
+        (t("Фон", "Deep"), Color32::from_rgb(dr, dg, db)),
+        (t("Акцент 1", "Accent 1"), Color32::from_rgb(c.accent1[0], c.accent1[1], c.accent1[2])),
+        (t("Свет", "Ice"), Color32::from_rgb(ir, ig, ib)),
+        (t("Акцент 2", "Accent 2"), Color32::from_rgb(c.accent2[0], c.accent2[1], c.accent2[2])),
+        (t("Бумага", "Paper"), Color32::from_rgb(243, 242, 238)),
+    ];
+    let w = ui.available_width();
+    let (bar, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
+    let n = stops.len();
+    for (i, (label, col)) in stops.iter().enumerate() {
+        let x0 = (bar.left() + bar.width() * i as f32 / n as f32).round();
+        let x1 = (bar.left() + bar.width() * (i + 1) as f32 / n as f32).round();
+        let seg = Rect::from_min_max(pos2(x0, bar.top()), pos2(x1, bar.bottom()));
+        let cr = CornerRadius {
+            nw: if i == 0 { 7 } else { 0 },
+            sw: if i == 0 { 7 } else { 0 },
+            ne: if i + 1 == n { 7 } else { 0 },
+            se: if i + 1 == n { 7 } else { 0 },
+        };
+        ui.painter().rect_filled(seg, cr, *col);
+        let sr = ui.interact(seg, ui.make_persistent_id(("ppal", i)), Sense::hover());
+        let _ = sr.on_hover_text(format!("{label}  #{:02x}{:02x}{:02x}", col.r(), col.g(), col.b()));
+    }
+    ui.painter().rect_stroke(bar, 7.0, Stroke::new(1.0, Color32::from_white_alpha(28)), StrokeKind::Inside);
+    ui.add_space(4.0);
+    let legend = stops.iter().map(|(l, _)| *l).collect::<Vec<_>>().join("  ·  ");
+    ui.label(RichText::new(legend).size(11.0).color(p.weak));
+}
+
+/// Primary button in Accent 1 (`+ Add picture`, etc.).
 fn primary(text: &str, height: f32) -> impl egui::Widget + '_ {
     move |ui: &mut egui::Ui| {
         let p = pal();
-        let r = ui.add(egui::Button::new(RichText::new(text).strong().color(p.on_fill)).fill(p.fill).min_size(vec2(0.0, height)));
+        let r = ui.add(
+            egui::Button::new(RichText::new(text).strong().color(p.on_fill))
+                .fill(p.fill)
+                .stroke(Stroke::NONE)
+                .corner_radius(7.0)
+                .min_size(vec2(0.0, height)),
+        );
         if r.hovered() {
-            ui.painter().rect_stroke(r.rect, 6.0, Stroke::new(1.5, p.title), StrokeKind::Outside);
+            ui.painter().rect_stroke(r.rect, 7.0, Stroke::new(1.2, Color32::from_white_alpha(170)), StrokeKind::Inside);
         }
         r
+    }
+}
+
+/// Secondary hero button in Accent 2 (`Apply to Live`).
+fn primary2(text: &str, height: f32) -> impl egui::Widget + '_ {
+    move |ui: &mut egui::Ui| {
+        let p = pal();
+        let r = ui.add(
+            egui::Button::new(RichText::new(text).strong().color(p.on_fill2))
+                .fill(p.fill2)
+                .stroke(Stroke::NONE)
+                .corner_radius(7.0)
+                .min_size(vec2(0.0, height)),
+        );
+        if r.hovered() {
+            ui.painter().rect_stroke(r.rect, 7.0, Stroke::new(1.2, Color32::from_white_alpha(180)), StrokeKind::Inside);
+        }
+        r
+    }
+}
+
+fn hairline_btn(text: &str, height: f32) -> impl egui::Widget + '_ {
+    move |ui: &mut egui::Ui| {
+        let p = pal();
+        ui.add(
+            egui::Button::new(RichText::new(text).color(p.text))
+                .fill(p.row)
+                .stroke(Stroke::new(1.0, p.line))
+                .corner_radius(7.0)
+                .min_size(vec2(0.0, height)),
+        )
     }
 }
 
@@ -804,21 +1057,10 @@ fn icon(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, tip: &str) -> egui
     ui.add(egui::Button::new(text).frame(false).min_size(vec2(24.0, 24.0))).on_hover_text(tip)
 }
 
-/// A slider showing `v` as percent; writes back only when moved.
-fn pct_slider(ui: &mut egui::Ui, v: &mut f32, range: RangeInclusive<f32>, log: bool) -> bool {
-    let mut x = *v * 100.0;
-    let r = ui.add(Slider::new(&mut x, range).suffix(" %").fixed_decimals(0).logarithmic(log));
-    if r.changed() {
-        *v = x / 100.0;
-        true
-    } else {
-        false
-    }
-}
-
 fn zone_combo(ui: &mut egui::Ui, id: &str, zone: &mut String) -> bool {
     let mut changed = false;
-    egui::ComboBox::from_id_salt(id).selected_text(config::zone_name(zone)).width(200.0).show_ui(ui, |ui| {
+    let w = (ui.available_width() - 6.0).clamp(116.0, 190.0);
+    egui::ComboBox::from_id_salt(id).selected_text(config::zone_name(zone)).width(w).show_ui(ui, |ui| {
         for z in ZONES {
             if ui.selectable_label(zone.as_str() == z, config::zone_name(z)).clicked() && zone.as_str() != z {
                 *zone = z.to_string();
@@ -861,6 +1103,12 @@ impl Editor {
         let (update_tx, update_rx) = channel();
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || retheme_worker(job_rx, done_tx, ctx));
+        let brand_rgba = crate::icon::rgba(64);
+        let brand_icon = cc.egui_ctx.load_texture(
+            "brand_icon",
+            ColorImage::from_rgba_unmultiplied([64, 64], &brand_rgba),
+            TextureOptions::LINEAR,
+        );
         let now = Instant::now();
         let mut e = Editor {
             cfg,
@@ -909,6 +1157,7 @@ impl Editor {
             update_rx,
             next_update_check: now + update::CHECK_INTERVAL,
             auto_update_attempted: false,
+            brand_icon,
             ws: WorkshopUi::new(),
             ai: AiUi::new(),
         };
@@ -1074,11 +1323,13 @@ impl Editor {
         }
     }
 
-    /// Renders the preview `width_px` physical pixels wide, if anything changed.
+    /// Renders the preview at a stable crisp resolution so resizing the window never triggers
+    /// per-pixel D3D11 GPU readbacks or CPU palette rescans (egui's GPU sampler scales smoothly).
     fn render_preview(&mut self, ctx: &egui::Context, width_px: f32) {
         let Ok(pv) = &mut self.pv else { return };
         let (Some(fs), Some(f)) = (pv.frame_size(), &self.frame) else { return };
-        let scale = (fs[0] as f32 / width_px.max(64.0)).max(1.0);
+        let bucket_w = if width_px > 1800.0 { fs[0] as f32 } else { (fs[0] as f32).min(1600.0) };
+        let scale = (fs[0] as f32 / bucket_w.max(64.0)).max(1.0);
         let key = config::fnv(
             &[self.skin_hash, f.gen, f.uploaded.unwrap_or(0), scale.to_bits() as u64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(),
         );
@@ -2089,255 +2340,323 @@ impl Editor {
         let painter = ctx.layer_painter(LayerId::background());
         painter.rect_filled(ctx.screen_rect(), 0.0, pal().stage);
         let dt = self.fade_dt(ctx);
+        let animate = self.shot.is_none();
+        let focused = self.focused;
         if let Some(g) = &mut self.glow {
-            g.paint(ctx, &painter, dt);
+            g.paint(ctx, &painter, dt, animate, focused);
         }
     }
 
     fn top_bar(&mut self, ctx: &egui::Context) {
         let p = pal();
-        let bar = egui::TopBottomPanel::top("top").frame(egui::Frame::new().fill(p.top.gamma_multiply(palette::TOP_ALPHA)).inner_margin(Margin::symmetric(16, 10))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("✦").size(19.0).strong().color(p.accent2));
-                ui.label(RichText::new(APP_NAME).size(19.0).strong().color(p.accent));
-                if matches!(self.update, Upd::Downloading | Upd::Restarting) {
-                    ui.add_space(4.0);
-                    ui.spinner();
-                    let label = if self.update == Upd::Downloading {
-                        t("Обновляюсь…", "Updating…")
-                    } else {
-                        t("Перезапускаю…", "Restarting…")
-                    };
-                    ui.label(RichText::new(label).small().color(p.accent2));
-                } else if let Some(r) = &self.release {
-                    let text = format!("⬆ {} {}", t("Обновление", "Update"), r.version);
-                    let tip = t("Вышла новая версия Ableton Skin Lab", "A new version of Ableton Skin Lab is out");
-                    if ui.add(primary(&text, 0.0)).on_hover_text(tip).clicked() {
-                        self.update_open = true;
+        let bar = egui::TopBottomPanel::top("top")
+            .frame(egui::Frame::new().fill(p.top.gamma_multiply(palette::TOP_ALPHA)).inner_margin(Margin::symmetric(18, 10)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let (mr, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                    ui.painter().image(self.brand_icon.id(), mr, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                    ui.label(RichText::new(APP_NAME).size(16.0).strong().color(p.title));
+                    if matches!(self.update, Upd::Downloading | Upd::Restarting) {
+                        ui.add_space(2.0);
+                        ui.spinner();
+                        let label = if self.update == Upd::Downloading {
+                            t("Обновляюсь…", "Updating…")
+                        } else {
+                            t("Перезапускаю…", "Restarting…")
+                        };
+                        ui.label(RichText::new(label).small().color(p.accent2));
+                    } else if let Some(r) = &self.release {
+                        let text = format!("⬆ {} {}", t("Обновление", "Update"), r.version);
+                        let tip = t("Вышла новая версия Ableton Skin Lab", "A new version of Ableton Skin Lab is out");
+                        if ui.add(primary(&text, 26.0)).on_hover_text(tip).clicked() {
+                            self.update_open = true;
+                        }
                     }
-                }
-                ui.add_space(12.0);
-                // Segmented mode switcher: Editor | Workshop
-                egui::Frame::new()
-                    .fill(p.deep)
-                    .stroke(Stroke::new(1.0, p.line))
-                    .corner_radius(9.0)
-                    .inner_margin(Margin::same(3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let ed_active = !self.ws.open;
-                            let ed_btn = egui::Button::new(
-                                RichText::new(t("Редактор", "Editor"))
-                                    .strong()
-                                    .color(if ed_active { p.on_fill } else { p.weak }),
-                            )
-                            .fill(if ed_active { p.fill } else { Color32::TRANSPARENT })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(6.0)
-                            .min_size(vec2(0.0, 26.0));
-                            if ui.add(ed_btn).clicked() {
-                                self.ws.open = false;
-                            }
-                            let ws_active = self.ws.open;
-                            let ws_label = match self.ws.approved_count {
-                                Some(n) if n > 0 && !ws_active => format!("{}  ·  {n}", t("✦ Мастерская", "✦ Workshop")),
-                                _ => t("✦ Мастерская", "✦ Workshop").to_string(),
-                            };
-                            let ws_btn = egui::Button::new(
-                                RichText::new(ws_label)
-                                    .strong()
-                                    .color(if ws_active { p.on_fill } else { p.title }),
-                            )
-                            .fill(if ws_active { p.fill } else { p.accent.gamma_multiply(0.18) })
-                            .stroke(if ws_active {
-                                Stroke::NONE
-                            } else {
-                                Stroke::new(1.0, p.accent.gamma_multiply(0.68))
-                            })
-                            .corner_radius(6.0)
-                            .min_size(vec2(0.0, 26.0));
-                            let wr = ui
-                                .add(ws_btn)
-                                .on_hover_text(t("Скачать чужие скины или поделиться своим", "Browse community skins or share yours"));
-                            if !ws_active && wr.hovered() {
-                                ui.painter().rect_stroke(wr.rect, 6.0, Stroke::new(1.2, p.accent), StrokeKind::Inside);
-                            }
-                            if wr.clicked() {
-                                self.open_workshop(ctx);
-                            }
+                    ui.add_space(8.0);
+                    // Clean recessed pill switcher: Editor | Workshop
+                    egui::Frame::new()
+                        .fill(p.deep)
+                        .stroke(Stroke::new(1.0, p.line))
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::same(3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                let ed_active = !self.ws.open;
+                                let ed_btn = egui::Button::new(
+                                    RichText::new(t("Редактор", "Editor"))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(if ed_active { Color32::WHITE } else { p.weak }),
+                                )
+                                .fill(if ed_active { Color32::from_rgb(36, 36, 46) } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(6.0)
+                                .min_size(vec2(0.0, 25.0));
+                                if ui.add(ed_btn).clicked() {
+                                    self.ws.open = false;
+                                }
+                                let ws_active = self.ws.open;
+                                let ws_label = match self.ws.approved_count {
+                                    Some(n) if n > 0 && !ws_active => format!("{} · {n}", t("Мастерская", "Workshop")),
+                                    _ => t("Мастерская", "Workshop").to_string(),
+                                };
+                                let ws_btn = egui::Button::new(
+                                    RichText::new(ws_label)
+                                        .size(13.0)
+                                        .strong()
+                                        .color(if ws_active { Color32::WHITE } else { p.weak }),
+                                )
+                                .fill(if ws_active { Color32::from_rgb(36, 36, 46) } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(6.0)
+                                .min_size(vec2(0.0, 25.0));
+                                let wr = ui
+                                    .add(ws_btn)
+                                    .on_hover_text(t("Скачать чужие скины или поделиться своим", "Browse community skins or share yours"));
+                                if !ws_active && wr.hovered() {
+                                    ui.painter().rect_stroke(wr.rect, 6.0, Stroke::new(1.0, p.line), StrokeKind::Inside);
+                                }
+                                if wr.clicked() {
+                                    self.open_workshop(ctx);
+                                }
+                            });
                         });
-                    });
 
-                if !self.ws.open {
-                    ui.add_space(10.0);
-                    let mut active = self.cfg.active;
-                    egui::ComboBox::from_id_salt("skin")
-                        .selected_text(RichText::new(self.skin().name.as_str()).strong())
-                        .width(185.0)
-                        .show_ui(ui, |ui| {
-                            for (i, s) in self.cfg.skins.iter().enumerate() {
-                                ui.selectable_value(&mut active, i, s.name.as_str());
+                    if !self.ws.open {
+                        ui.add_space(4.0);
+                        let mut active = self.cfg.active;
+                        egui::ComboBox::from_id_salt("skin")
+                            .selected_text(RichText::new(self.skin().name.as_str()).size(13.0).strong().color(p.title))
+                            .width(168.0)
+                            .show_ui(ui, |ui| {
+                                for (i, s) in self.cfg.skins.iter().enumerate() {
+                                    ui.selectable_value(&mut active, i, s.name.as_str());
+                                }
+                            });
+                        if active != self.cfg.active {
+                            self.cfg.active = active;
+                            self.sel = None;
+                            self.drag = None;
+                        }
+                        if ui.add(hairline_btn(t("+ Новый", "+ New"), 28.0)).on_hover_text(t("Пустой скин", "An empty skin")).clicked() {
+                            self.dialog = Some(Dialog::New(String::new()));
+                            self.focus_dialog = true;
+                        }
+                        let mut do_copy = false;
+                        let mut do_rename = false;
+                        let mut do_delete = false;
+                        let mut do_share = false;
+                        let mut do_export = false;
+                        let mut do_import = false;
+                        let can_delete = self.cfg.skins.len() > 1;
+                        ui.menu_button("⋯", |ui| {
+                            if ui.button(t("Копия скина", "Duplicate skin")).clicked() {
+                                do_copy = true;
+                                ui.close_menu();
                             }
-                        });
-                    if active != self.cfg.active {
-                        self.cfg.active = active;
-                        self.sel = None;
-                        self.drag = None;
-                    }
-                    if ui.button(t("+ Новый", "+ New")).on_hover_text(t("Пустой скин", "An empty skin")).clicked() {
-                        self.dialog = Some(Dialog::New(String::new()));
-                        self.focus_dialog = true;
-                    }
-                    let mut do_copy = false;
-                    let mut do_rename = false;
-                    let mut do_delete = false;
-                    let mut do_share = false;
-                    let mut do_export = false;
-                    let mut do_import = false;
-                    let can_delete = self.cfg.skins.len() > 1;
-                    ui.menu_button("⋯", |ui| {
-                        if ui.button(t("Копия скина", "Duplicate skin")).clicked() {
-                            do_copy = true;
-                            ui.close_menu();
+                            if ui.button(t("Переименовать…", "Rename…")).clicked() {
+                                do_rename = true;
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(can_delete, egui::Button::new(t("Удалить скин…", "Delete skin…"))).clicked() {
+                                do_delete = true;
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button(t("⬆ Поделиться в Мастерской…", "⬆ Share to Workshop…")).clicked() {
+                                do_share = true;
+                                ui.close_menu();
+                            }
+                            if ui.button(t("Экспорт .skinlab…", "Export .skinlab…")).clicked() {
+                                do_export = true;
+                                ui.close_menu();
+                            }
+                            if ui.button(t("Импорт .skinlab…", "Import .skinlab…")).clicked() {
+                                do_import = true;
+                                ui.close_menu();
+                            }
+                        })
+                        .response
+                        .on_hover_text(t("Действия со скином, экспорт и публикация", "Skin actions, export and sharing"));
+                        if do_copy {
+                            self.copy_skin();
                         }
-                        if ui.button(t("Переименовать…", "Rename…")).clicked() {
-                            do_rename = true;
-                            ui.close_menu();
+                        if do_rename {
+                            self.dialog = Some(Dialog::Rename(self.skin().name.clone()));
+                            self.focus_dialog = true;
                         }
-                        if ui.add_enabled(can_delete, egui::Button::new(t("Удалить скин…", "Delete skin…"))).clicked() {
-                            do_delete = true;
-                            ui.close_menu();
+                        if do_delete {
+                            self.dialog = Some(Dialog::Delete);
                         }
-                        ui.separator();
-                        if ui.button(t("⬆ Поделиться в Мастерской…", "⬆ Share to Workshop…")).clicked() {
-                            do_share = true;
-                            ui.close_menu();
+                        if do_share {
+                            self.open_share();
                         }
-                        if ui.button(t("Экспорт .skinlab…", "Export .skinlab…")).clicked() {
-                            do_export = true;
-                            ui.close_menu();
+                        if do_export {
+                            self.export_current_skin();
                         }
-                        if ui.button(t("Импорт .skinlab…", "Import .skinlab…")).clicked() {
-                            do_import = true;
-                            ui.close_menu();
-                        }
-                    })
-                    .response
-                    .on_hover_text(t("Действия со скином, экспорт и публикация", "Skin actions, export and sharing"));
-                    if do_copy {
-                        self.copy_skin();
-                    }
-                    if do_rename {
-                        self.dialog = Some(Dialog::Rename(self.skin().name.clone()));
-                        self.focus_dialog = true;
-                    }
-                    if do_delete {
-                        self.dialog = Some(Dialog::Delete);
-                    }
-                    if do_share {
-                        self.open_share();
-                    }
-                    if do_export {
-                        self.export_current_skin();
-                    }
-                    if do_import {
-                        self.import_skin_dialog();
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // right to left: EN, then RU
-                    let en = lang::english();
-                    for (code, name, on) in [("en", "EN", en), ("ru", "RU", !en)] {
-                        if ui.selectable_label(on, name).on_hover_text(t("Язык интерфейса", "Interface language")).clicked() && !on {
-                            self.cfg.lang = code.into();
-                            lang::set(code);
+                        if do_import {
+                            self.import_skin_dialog();
                         }
                     }
-                    ui.add_space(14.0);
-                    let (text, color) = if self.live_open {
-                        (t("● Live открыт", "● Live is open"), Color32::from_rgb(110, 220, 140))
-                    } else {
-                        (t("○ Live не запущен", "○ Live is not running"), p.weak)
-                    };
-                    ui.label(RichText::new(text).color(color));
-                    if !self.engine_on
-                        && ui
-                            .button(t("Запустить фон", "Start background"))
-                            .on_hover_text(t("Фоновая часть Ableton Skin Lab рисует картинки поверх Live", "The background part of Ableton Skin Lab draws the pictures over Live"))
-                            .clicked()
-                    {
-                        config::start_engine();
-                        self.next_status = Instant::now() + Duration::from_millis(1500);
-                    }
-                    ui.add_space(16.0);
-                    let mut auto = self.autostart;
-                    if ui.checkbox(&mut auto, t("Запускать с Windows", "Start with Windows")).changed() {
-                        config::set_autostart(auto);
-                        self.autostart = config::autostart();
-                    }
-                    ui.checkbox(&mut self.cfg.enabled, t("Скин включён", "Skin on"))
-                        .on_hover_text(t("Выключи — и Live вернётся к своей обычной теме", "Turn it off and Live goes back to its usual theme"));
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        // Minimalist editorial RU / EN switcher
+                        let en = lang::english();
+                        let en_btn = ui
+                            .add(
+                                egui::Label::new(RichText::new("EN").size(12.0).strong().color(if en { Color32::WHITE } else { p.weak }))
+                                    .sense(Sense::click()),
+                            )
+                            .on_hover_text(t("Язык интерфейса", "Interface language"));
+                        if en_btn.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if en_btn.clicked() && !en {
+                            self.cfg.lang = "en".into();
+                            lang::set("en");
+                        }
+                        ui.label(RichText::new("/").size(12.0).color(p.line));
+                        let ru_btn = ui
+                            .add(
+                                egui::Label::new(RichText::new("RU").size(12.0).strong().color(if !en { Color32::WHITE } else { p.weak }))
+                                    .sense(Sense::click()),
+                            )
+                            .on_hover_text(t("Язык интерфейса", "Interface language"));
+                        if ru_btn.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if ru_btn.clicked() && en {
+                            self.cfg.lang = "ru".into();
+                            lang::set("ru");
+                        }
+
+                        ui.add_space(8.0);
+                        // Live status hairline pill (exact single allocation so dot always sits left of text)
+                        let (dot_col, status_txt, fg_col) = if self.live_open {
+                            (Color32::from_rgb(104, 224, 146), t("LIVE ОТКРЫТ", "LIVE OPEN"), p.strong)
+                        } else {
+                            (Color32::from_rgb(112, 112, 128), t("LIVE ЗАКРЫТ", "LIVE OFF"), p.weak)
+                        };
+                        let sg = ui.painter().layout_no_wrap(status_txt.to_string(), mono_font(11.0), fg_col);
+                        let pill_w = 10.0 + 7.0 + 6.0 + sg.size().x + 10.0;
+                        let (sr, _) = ui.allocate_exact_size(vec2(pill_w, 24.0), Sense::hover());
+                        ui.painter().rect_filled(sr, 7.0, p.deep);
+                        ui.painter().rect_stroke(sr, 7.0, Stroke::new(1.0, p.line), StrokeKind::Inside);
+                        ui.painter().circle_filled(pos2(sr.left() + 13.5, sr.center().y), 3.2, dot_col);
+                        ui.painter().galley(pos2(sr.left() + 23.0, sr.center().y - sg.size().y * 0.5), sg, fg_col);
+                        if !self.engine_on
+                            && ui
+                                .add(hairline_btn(t("Запустить фон", "Start engine"), 26.0))
+                                .on_hover_text(t("Фоновая часть Ableton Skin Lab рисует картинки поверх Live", "The background part of Ableton Skin Lab draws the pictures over Live"))
+                                .clicked()
+                        {
+                            config::start_engine();
+                            self.next_status = Instant::now() + Duration::from_millis(1500);
+                        }
+                        ui.add_space(10.0);
+                        let mut auto = self.autostart;
+                        if pill_toggle(ui, &mut auto, t("Автозапуск", "Autostart"))
+                            .on_hover_text(t("Запускать вместе с Windows", "Start with Windows"))
+                            .changed()
+                        {
+                            config::set_autostart(auto);
+                            self.autostart = config::autostart();
+                        }
+                        ui.add_space(8.0);
+                        pill_toggle(ui, &mut self.cfg.enabled, t("Скин", "Skin on"))
+                            .on_hover_text(t("Выключи — и Live вернётся к своей обычной теме", "Turn it off and Live goes back to its usual theme"));
+                    });
                 });
             });
-        });
-        let edge = Rect::from_min_max(pos2(bar.response.rect.left(), bar.response.rect.bottom() - 2.0), bar.response.rect.right_bottom());
-        strip(&ctx.layer_painter(LayerId::background()), edge, &[p.accent, p.accent2, Color32::TRANSPARENT]);
+        // Crisp 1px architectural hairline separating top bar from workspace
+        let b = bar.response.rect;
+        ctx.layer_painter(LayerId::background()).line_segment(
+            [pos2(b.left(), b.bottom()), pos2(b.right(), b.bottom())],
+            Stroke::new(1.0, p.line),
+        );
     }
 
     fn side_panel(&mut self, ctx: &egui::Context) {
+        let p = pal();
         egui::SidePanel::right("side")
             .resizable(true)
-            .default_width(400.0)
-            .width_range(340.0..=560.0)
-            .frame(egui::Frame::new().fill(pal().side.gamma_multiply(palette::SIDE_ALPHA)).inner_margin(Margin::symmetric(14, 10)))
+            .default_width(378.0)
+            .width_range(336.0..=490.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin { left: 0, right: 16, top: 14, bottom: 14 }),
+            )
             .show(ctx, |ui| {
-                egui::TopBottomPanel::bottom("apply")
-                    .frame(egui::Frame::new().inner_margin(Margin { left: 0, right: 0, top: 10, bottom: 2 }))
-                    .show_inside(ui, |ui| self.apply_bar(ui));
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    self.layers_ui(ui);
-                    if let Some(i) = self.sel {
-                        ui.add_space(8.0);
-                        ui.separator();
-                        self.layer_ui(ui, i);
-                    }
-                    ui.add_space(8.0);
-                    ui.separator();
-                    self.colors_ui(ui);
-                    ui.add_space(12.0);
-                });
+                // Floating dark Void inspector card with 1px architectural rim
+                egui::Frame::new()
+                    .fill(p.side.gamma_multiply(palette::SIDE_ALPHA))
+                    .stroke(Stroke::new(1.0, p.line))
+                    .corner_radius(12.0)
+                    .inner_margin(Margin { left: 16, right: 16, top: 14, bottom: 14 })
+                    .show(ui, |ui| {
+                        ui.set_min_height(ui.available_height());
+                        egui::TopBottomPanel::bottom("apply")
+                            .frame(egui::Frame::new().inner_margin(Margin { left: 0, right: 0, top: 10, bottom: 0 }))
+                            .show_inside(ui, |ui| self.apply_bar(ui));
+                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                            self.layers_ui(ui);
+                            if let Some(i) = self.sel {
+                                swiss_divider(ui);
+                                self.layer_ui(ui, i);
+                            }
+                            swiss_divider(ui);
+                            self.colors_ui(ui);
+                            ui.add_space(10.0);
+                        });
+                    });
             });
     }
 
     /// Live takes new interface colours only from here: a new theme brings Live to the front.
     fn apply_bar(&mut self, ui: &mut egui::Ui) {
+        let p = pal();
+        let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().line_segment([pos2(sep.left(), sep.center().y), pos2(sep.right(), sep.center().y)], Stroke::new(1.0, p.line));
+        ui.add_space(10.0);
         let pending = self.skin().draft.is_some();
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             let text = t("Применить в Live", "Apply to Live");
             if pending {
-                if ui.add(primary(text, 32.0)).clicked() {
+                if ui.add(primary2(text, 32.0)).clicked() {
                     self.apply_colors();
                 }
             } else {
-                ui.add_enabled(false, egui::Button::new(RichText::new(text).strong()).fill(pal().row).min_size(vec2(0.0, 32.0)));
+                ui.add_enabled(
+                    false,
+                    egui::Button::new(RichText::new(text).strong().color(p.weak))
+                        .fill(p.row)
+                        .stroke(Stroke::new(1.0, p.line))
+                        .corner_radius(7.0)
+                        .min_size(vec2(0.0, 32.0)),
+                );
             }
             if pending
                 && ui
-                    .add(egui::Button::new(t("Отменить", "Revert")).min_size(vec2(0.0, 32.0)))
+                    .add(hairline_btn(t("Отменить", "Revert"), 32.0))
                     .on_hover_text(t("Вернуть цвета, которые сейчас в Live", "Back to the colours Live has now"))
                     .clicked()
             {
                 self.skin_mut().draft = None;
             }
         });
+        ui.add_space(4.0);
         let note = if pending {
             t(
-                "Новые цвета пока только в превью. Live перекрасится по кнопке — на миг выйдет вперёд со своими настройками.",
-                "The new colours are only in the preview so far. Live repaints when you apply them, coming to the front with its settings for a moment.",
+                "Новые цвета пока только в превью — нажми кнопку, чтобы перекрасить Live.",
+                "New colours are in the preview draft — apply to repaint Live.",
             )
         } else {
-            t("В Live сейчас эти цвета. Картинки появляются в Live сразу.", "Live has these colours. Pictures show up in Live right away.")
+            t("В Live сейчас эти цвета. Картинки обновляются сразу.", "Live has these colours. Pictures update live.")
         };
         match self.problem.as_ref().filter(|_| !pending && self.engine_on && self.live_open) {
             Some(e) => {
@@ -2349,13 +2668,18 @@ impl Editor {
                 ui.label(RichText::new(text).small().color(Color32::from_rgb(255, 140, 120)));
             }
             None => {
-                ui.label(RichText::new(note).small().color(pal().weak));
+                ui.label(RichText::new(note).size(11.0).color(p.weak));
             }
         }
     }
 
     fn layers_ui(&mut self, ui: &mut egui::Ui) {
-        section(ui, t("Картинки", "Pictures"), Some(t("Выше в списке — поверх остальных", "Higher in the list is on top")));
+        swiss_section(
+            ui,
+            "01",
+            t("Картинки", "Pictures"),
+            Some(t("слои и расположение", "layers & placement")),
+        );
         let rows: Vec<(String, String, &'static str, bool, bool)> = self
             .skin()
             .layers
@@ -2368,10 +2692,11 @@ impl Editor {
         if rows.is_empty() {
             ui.label(
                 RichText::new(t(
-                    "Пока пусто. Добавь картинку кнопкой ниже, перетащи файл прямо в окно или дважды щёлкни по панели на превью.",
-                    "Nothing here yet. Add a picture with the button below, drop a file into the window, or double-click a panel in the preview.",
+                    "Пока пусто — добавь картинку кнопкой ниже, перетащи файл в окно или дважды щёлкни по панели.",
+                    "Nothing here yet — add a picture below, drop a file into the window, or double-click a panel.",
                 ))
-                    .color(pal().weak),
+                .size(12.0)
+                .color(pal().weak),
             );
             ui.add_space(4.0);
         }
@@ -2379,7 +2704,7 @@ impl Editor {
         let mut act = None;
         for i in (0..n).rev() {
             let (path, name, zone, hidden, failed) = &rows[i];
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
             let p = pal();
             let selected = self.sel == Some(i);
             let fill = if selected {
@@ -2389,12 +2714,20 @@ impl Editor {
             } else {
                 p.row
             };
+            let border = if selected {
+                p.accent.gamma_multiply(0.85)
+            } else if resp.hovered() {
+                Color32::from_white_alpha(46)
+            } else {
+                p.line
+            };
             ui.painter().rect_filled(rect, 8.0, fill);
+            ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0, border), StrokeKind::Inside);
             if resp.clicked() {
                 act = Some(Act::Select(i));
             }
             let thumb = self.thumb(ui.ctx(), path);
-            let mut row = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 4.0))).layout(Layout::right_to_left(Align::Center)));
+            let mut row = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(7.0, 5.0))).layout(Layout::right_to_left(Align::Center)));
             row.spacing_mut().item_spacing.x = 2.0;
             if icon(&mut row, "✕", t("Убрать из скина", "Remove from the skin")).clicked() {
                 act = Some(Act::Remove(i));
@@ -2405,51 +2738,65 @@ impl Editor {
             if icon(&mut row, "▲", t("Выше", "Up")).clicked() && i + 1 < n {
                 act = Some(Act::Swap(i, i + 1));
             }
-            let eye = RichText::new("👁").color(if *hidden { Color32::from_gray(90) } else { Color32::WHITE });
+            let eye = RichText::new("👁").color(if *hidden { Color32::from_gray(90) } else { p.text });
             if icon(&mut row, eye, if *hidden { t("Показать", "Show") } else { t("Спрятать", "Hide") }).clicked() {
                 act = Some(Act::Hide(i));
             }
             row.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let (tr, _) = ui.allocate_exact_size(vec2(64.0, 42.0), Sense::hover());
+                let (tr, _) = ui.allocate_exact_size(vec2(58.0, 40.0), Sense::hover());
                 match &thumb {
                     Some(t) => {
-                        let tint = if *hidden { Color32::from_gray(80) } else { Color32::WHITE };
-                        ui.painter().image(t.id(), tr, cover_uv(t.size(), tr), tint);
+                        paint_rounded_image(ui, tr, t, cover_uv(t.size(), tr), CornerRadius::same(5));
+                        if *hidden {
+                            ui.painter().rect_filled(tr, 5.0, Color32::from_black_alpha(150));
+                        }
+                        ui.painter().rect_stroke(tr, 5.0, Stroke::new(1.0, Color32::from_white_alpha(24)), StrokeKind::Inside);
                     }
                     None => {
-                        ui.painter().rect_filled(tr, 4.0, Color32::from_gray(50));
+                        ui.painter().rect_filled(tr, 5.0, p.deep);
                     }
                 }
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
-                    let mut title = RichText::new(name.as_str());
+                    let mut title = RichText::new(name.as_str()).size(13.0).strong().color(p.strong);
                     if *hidden {
-                        title = title.color(if selected { p.text } else { p.weak }).strikethrough();
+                        title = title.color(p.weak).strikethrough();
                     }
                     ui.add(egui::Label::new(title).truncate());
                     let sub = if *failed {
-                        RichText::new(t("не открылась", "did not open")).small().color(Color32::from_rgb(255, 120, 120))
+                        RichText::new(t("не открылась", "did not open")).size(11.5).color(Color32::from_rgb(255, 120, 120))
                     } else {
-                        RichText::new(*zone).small().color(if selected { p.text } else { p.weak })
+                        RichText::new(*zone).size(11.5).color(p.weak)
                     };
                     ui.add(egui::Label::new(sub).truncate());
                 });
             });
-            ui.add_space(3.0);
+            ui.add_space(4.0);
         }
         if let Some(a) = act {
             self.apply(a);
         }
         ui.add_space(6.0);
+        let avail = ui.available_width();
+        let btn_w = ((avail - 8.0) * 0.50).max(128.0);
         ui.horizontal(|ui| {
-            if ui.add(primary(t("+ Добавить картинку", "+ Add picture"), 30.0)).clicked() {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let add_btn = egui::Button::new(RichText::new(t("+ Добавить картинку", "+ Add picture")).size(12.5).strong().color(pal().on_fill))
+                .fill(pal().fill)
+                .stroke(Stroke::NONE)
+                .corner_radius(7.0)
+                .min_size(vec2(btn_w, 30.0));
+            let r = ui.add(add_btn);
+            if r.hovered() {
+                ui.painter().rect_stroke(r.rect, 7.0, Stroke::new(1.2, Color32::from_white_alpha(170)), StrokeKind::Inside);
+            }
+            if r.clicked() {
                 let zone = self.zone.clone();
                 for f in pick_files() {
                     self.add_picture(&f, &zone);
                 }
             }
-            ui.label(t("в", "to"));
             zone_combo(ui, "add_zone", &mut self.zone);
         });
     }
@@ -2459,86 +2806,73 @@ impl Editor {
             self.sel = None;
             return;
         }
-        section(ui, t("Картинка", "Picture"), None);
+        swiss_section(ui, "·", t("Слой", "Layer"), None);
         let has_window_bg = self.skin().layers.iter().any(|l| l.zone == "window" && l.fit != Fit::Free && !l.hidden);
         let mut act = None;
         let mut new_zone = None;
         let skin = self.skin_mut();
         let l = &mut skin.layers[i];
-        egui::Grid::new("layer").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label(t("Где", "Where"));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("Зона", "Zone")).size(12.5).color(pal().weak));
             if zone_combo(ui, "layer_zone", &mut l.zone) {
                 new_zone = Some(l.zone.clone());
             }
-            ui.end_row();
-
-            ui.label(t("Как", "Fit"));
-            ui.horizontal(|ui| {
-                for (fit, name, tip) in [
-                    (Fit::Cover, t("Заполнить", "Fill"), t("Картинка закрывает всю панель, лишнее обрезается", "The picture covers the whole panel; what sticks out is cut off")),
-                    (Fit::Contain, t("Целиком", "Whole"), t("Видна вся картинка, по бокам — её размытые края", "The whole picture shows; its blurred edges fill the sides")),
-                    (Fit::Free, t("Наклейка", "Sticker"), t("Просто картинка: двигай и меняй размер как хочешь", "Just the picture: move and resize it as you like")),
-                ] {
-                    if ui.selectable_label(l.fit == fit, name).on_hover_text(tip).clicked() && l.fit != fit {
-                        l.fit = fit;
-                        if fit == Fit::Free {
-                            l.zoom = l.zoom.min(0.8);
-                        }
-                        clamp_layer(l);
-                    }
-                }
-            });
-            ui.end_row();
-
-            ui.label(t("Размер", "Size"));
-            let lo = if l.fit == Fit::Cover { 100.0 } else { 5.0 };
-            if pct_slider(ui, &mut l.zoom, lo..=600.0, true) {
-                clamp_layer(l);
-            }
-            ui.end_row();
-
-            let (lo, hi) = if l.fit == Fit::Cover { (0.0, 100.0) } else { (-100.0, 200.0) };
-            ui.label(t("Сдвиг ↔", "Shift ↔"));
-            pct_slider(ui, &mut l.anchor[0], lo..=hi, false);
-            ui.end_row();
-            ui.label(t("Сдвиг ↕", "Shift ↕"));
-            pct_slider(ui, &mut l.anchor[1], lo..=hi, false);
-            ui.end_row();
-
-            ui.label(t("Поворот", "Rotate"));
-            ui.horizontal(|ui| {
-                if ui.button("↻ 90°").clicked() {
-                    l.rotate = (l.rotate + 1) % 4;
-                }
-                ui.toggle_value(&mut l.mirror, t("⇋ Зеркально", "⇋ Mirror"));
-            });
-            ui.end_row();
-
-            ui.label(t("Размытие", "Blur"));
-            ui.add(Slider::new(&mut l.blur, 0.0..=60.0).suffix(" px").fixed_decimals(0));
-            ui.end_row();
-
-            ui.label(if l.ink { t("Сила линий", "Line strength") } else { t("Яркость", "Brightness") });
-            pct_slider(ui, &mut l.brightness, 0.0..=150.0, false);
-            ui.end_row();
-
-            ui.label(t("Видимость", "Opacity"));
-            pct_slider(ui, &mut l.opacity, 0.0..=100.0, false);
-            ui.end_row();
-
-            ui.label(t("Мягкий край", "Soft edge"));
-            let edges = !(l.fit == Fit::Cover && l.zoom >= 1.0);
-            ui.add_enabled_ui(edges, |ui| pct_slider(ui, &mut l.soft, 0.0..=50.0, false))
-                .response
-                .on_hover_text(t(
-                    "Плавный переход на краях картинки (у «Заполнить» краёв не видно)",
-                    "A smooth fade at the picture's edges (a Fill picture shows no edges)",
-                ));
-            ui.end_row();
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.checkbox(&mut l.ink, t("Только линии (мел)", "Lines only (chalk)")).on_hover_text(t(
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (fit, name, tip) in [
+                (Fit::Cover, t("Заполнить", "Fill"), t("Картинка закрывает всю панель, лишнее обрезается", "The picture covers the whole panel; what sticks out is cut off")),
+                (Fit::Contain, t("Целиком", "Whole"), t("Видна вся картинка, по бокам — её размытые края", "The whole picture shows; its blurred edges fill the sides")),
+                (Fit::Free, t("Наклейка", "Sticker"), t("Просто картинка: двигай и меняй размер как хочешь", "Just the picture: move and resize it as you like")),
+            ] {
+                let on = l.fit == fit;
+                let btn = egui::Button::new(RichText::new(name).size(12.0).color(if on { Color32::WHITE } else { pal().weak }))
+                    .fill(if on { Color32::from_rgb(38, 38, 48) } else { pal().row })
+                    .stroke(Stroke::new(1.0, if on { pal().accent.gamma_multiply(0.8) } else { pal().line }))
+                    .corner_radius(6.0)
+                    .min_size(vec2(0.0, 24.0));
+                if ui.add(btn).on_hover_text(tip).clicked() && l.fit != fit {
+                    l.fit = fit;
+                    if fit == Fit::Free {
+                        l.zoom = l.zoom.min(0.8);
+                    }
+                    clamp_layer(l);
+                }
+            }
+            if ui.add(hairline_btn("↻ 90°", 24.0)).clicked() {
+                l.rotate = (l.rotate + 1) % 4;
+            }
+            let mir_btn = egui::Button::new(RichText::new("⇋").size(12.5).color(if l.mirror { Color32::WHITE } else { pal().weak }))
+                .fill(if l.mirror { Color32::from_rgb(38, 38, 48) } else { pal().row })
+                .stroke(Stroke::new(1.0, if l.mirror { pal().accent.gamma_multiply(0.8) } else { pal().line }))
+                .corner_radius(6.0)
+                .min_size(vec2(28.0, 24.0));
+            if ui.add(mir_btn).on_hover_text(t("Отразить зеркально", "Mirror horizontally")).clicked() {
+                l.mirror = !l.mirror;
+            }
+        });
+        ui.add_space(6.0);
+
+        let lo_zoom = if l.fit == Fit::Cover { 1.0 } else { 0.05 };
+        if prism_slider(ui, "zoom", t("Размер", "Size"), format!("{:.0} %", l.zoom * 100.0), &mut l.zoom, lo_zoom..=6.0, false) {
+            clamp_layer(l);
+        }
+        let (lo_a, hi_a) = if l.fit == Fit::Cover { (0.0, 1.0) } else { (-1.0, 2.0) };
+        prism_slider(ui, "ax", t("Сдвиг ↔", "Shift ↔"), format!("{:.0} %", l.anchor[0] * 100.0), &mut l.anchor[0], lo_a..=hi_a, false);
+        prism_slider(ui, "ay", t("Сдвиг ↕", "Shift ↕"), format!("{:.0} %", l.anchor[1] * 100.0), &mut l.anchor[1], lo_a..=hi_a, false);
+        prism_slider(ui, "blur", t("Размытие", "Blur"), format!("{:.0} px", l.blur), &mut l.blur, 0.0..=60.0, false);
+        let br_lbl = if l.ink { t("Линии", "Lines") } else { t("Яркость", "Brightness") };
+        prism_slider(ui, "br", br_lbl, format!("{:.0} %", l.brightness * 100.0), &mut l.brightness, 0.0..=1.5, false);
+        prism_slider(ui, "op", t("Видимость", "Opacity"), format!("{:.0} %", l.opacity * 100.0), &mut l.opacity, 0.0..=1.0, false);
+        let edges = !(l.fit == Fit::Cover && l.zoom >= 1.0);
+        ui.add_enabled_ui(edges, |ui| {
+            prism_slider(ui, "soft", t("Мягкий край", "Soft edge"), format!("{:.0} %", l.soft * 100.0), &mut l.soft, 0.0..=0.5, false);
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut l.ink, RichText::new(t("Только линии (мел)", "Lines only (chalk)")).size(12.5)).on_hover_text(t(
                 "Для рисунков на светлой бумаге: бумага исчезает, линии становятся этим цветом",
                 "For drawings on light paper: the paper disappears, the lines take this colour",
             ));
@@ -2546,34 +2880,36 @@ impl Editor {
                 ui.color_edit_button_srgb(&mut l.ink_color);
             }
         });
-        ui.add_enabled(!l.ink, egui::Checkbox::new(&mut l.screen, t("Чёрный фон — в цвет панели", "Black background → panel colour"))).on_hover_text(t(
+        ui.add_enabled(
+            !l.ink,
+            egui::Checkbox::new(&mut l.screen, RichText::new(t("Чёрный фон → цвет панели", "Black bg → panel colour")).size(12.5)),
+        )
+        .on_hover_text(t(
             "Для картинок на тёмном фоне: чёрное сливается с панелью Live, видно только светлое",
             "For pictures on a dark background: black melts into Live's panel, only the light parts show",
         ));
         let zone = l.zone.clone();
         if zone != "window" && has_window_bg {
             let p = skin.panels.entry(zone).or_default();
-            ui.horizontal(|ui| {
-                ui.label(t("Фон всего окна здесь", "Whole-window background here"));
-                pct_slider(ui, &mut p.backdrop, 0.0..=100.0, false);
-            });
+            prism_slider(ui, "bd", t("Фон окна", "Backdrop"), format!("{:.0} %", p.backdrop * 100.0), &mut p.backdrop, 0.0..=1.0, false);
         }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button(t("Заменить…", "Replace…")).clicked() {
+            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+            if ui.add(hairline_btn(t("Заменить…", "Replace…"), 26.0)).clicked() {
                 act = Some(Act::Replace(i));
             }
             if ui
-                .button(t("Цвета из неё", "Colours from it"))
+                .add(hairline_btn(t("Цвета из неё", "Colours from it"), 26.0))
                 .on_hover_text(t("Подобрать цвета интерфейса по этой картинке", "Pick the interface colours from this picture"))
                 .clicked()
             {
                 act = Some(Act::ColorsFrom(i));
             }
-            if ui.button(t("Дублировать", "Duplicate")).on_hover_text("Ctrl+D").clicked() {
+            if ui.add(hairline_btn(t("Дублировать", "Duplicate"), 26.0)).on_hover_text("Ctrl+D").clicked() {
                 act = Some(Act::Duplicate(i));
             }
-            if ui.button(t("Убрать", "Remove")).on_hover_text("Delete").clicked() {
+            if ui.add(hairline_btn(t("Убрать", "Remove"), 26.0)).on_hover_text("Delete").clicked() {
                 act = Some(Act::Remove(i));
             }
         });
@@ -2586,29 +2922,45 @@ impl Editor {
     }
 
     fn colors_ui(&mut self, ui: &mut egui::Ui) {
-        section(ui, t("Цвета интерфейса", "Interface colours"), None);
+        swiss_section(ui, "02", t("Цвета интерфейса", "Interface colours"), None);
         let source = self
             .sel
             .and_then(|i| self.skin().layers.get(i))
+            .or_else(|| self.skin().layers.iter().find(|l| !l.hidden && l.zone == "window"))
+            .or_else(|| self.skin().layers.iter().find(|l| !l.hidden && l.zone == "lanes"))
             .or_else(|| self.skin().layers.iter().find(|l| !l.hidden))
             .map(|l| l.picture.clone());
         let mut from_picture = false;
-        // edits go to the draft; Live gets them with "Apply"
         let mut colors = self.skin().wanted().clone();
         let c = &mut colors;
-        if !c.palette.is_empty() {
-            ui.label(
-                RichText::new(t("Цвета картинки: щелчок — акцент 1, правый щелчок — акцент 2", "Picture colours: click = accent 1, right-click = accent 2"))
-                    .small()
-                    .color(pal().weak),
-            );
-            ui.horizontal_wrapped(|ui| {
-                for (rgb, share) in c.palette.clone() {
-                    let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                    ui.painter().rect_filled(r, 6.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-                    if resp.hovered() {
-                        ui.painter().rect_stroke(r, 6.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
-                    }
+
+        // Signature joined 6-block Prism palette bar
+        prism_palette_strip(ui, c);
+        ui.add_space(6.0);
+
+        // Compact accent pickers + extracted picture swatches
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+            ui.label(RichText::new(t("Акценты", "Accents")).size(12.0).color(pal().weak));
+            let tip1 = t("Акцент 1: выделение, кнопки, мигающее", "Accent 1: selection, buttons, blinking");
+            if ui.color_edit_button_srgb(&mut c.accent1).on_hover_text(tip1).changed() {
+                c.manual = true;
+            }
+            let tip2 = t("Акцент 2: клипы, выделение времени", "Accent 2: clips, time selection");
+            if ui.color_edit_button_srgb(&mut c.accent2).on_hover_text(tip2).changed() {
+                c.manual = true;
+            }
+            if !c.palette.is_empty() {
+                ui.add_space(4.0);
+                for (rgb, share) in c.palette.iter().take(6).copied() {
+                    let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                    ui.painter().rect_filled(r, 4.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                    let stroke = if resp.hovered() {
+                        Stroke::new(1.5, Color32::WHITE)
+                    } else {
+                        Stroke::new(1.0, Color32::from_white_alpha(32))
+                    };
+                    ui.painter().rect_stroke(r, 4.0, stroke, StrokeKind::Inside);
                     if resp.clicked() {
                         c.accent1 = rgb;
                         c.manual = true;
@@ -2617,53 +2969,58 @@ impl Editor {
                         c.accent2 = rgb;
                         c.manual = true;
                     }
-                    let _ = resp.on_hover_text(format!("{:.0} % {}", share * 100.0, t("картинки", "of the picture")));
+                    let _ = resp.on_hover_text(format!(
+                        "{:.0}% · {}",
+                        share * 100.0,
+                        t("ЛКМ — акцент 1, ПКМ — акцент 2", "Click = accent 1, right-click = accent 2")
+                    ));
                 }
-            });
-            ui.add_space(4.0);
-        }
-        egui::Grid::new("colors").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label(t("Акценты", "Accents"));
-            ui.horizontal(|ui| {
-                let tip1 = t("Главный: выделение, кнопки, мигающее", "Main: selection, buttons, blinking");
-                if ui.color_edit_button_srgb(&mut c.accent1).on_hover_text(tip1).changed() {
-                    c.manual = true;
-                }
-                let tip2 = t("Второй: клипы, выделение времени", "Second: clips, time selection");
-                if ui.color_edit_button_srgb(&mut c.accent2).on_hover_text(tip2).changed() {
-                    c.manual = true;
-                }
-            });
-            ui.end_row();
-            ui.label(t("Оттенок", "Hue"));
-            if ui.add(Slider::new(&mut c.hue, 0.0..=360.0).suffix("°").fixed_decimals(0)).changed() {
-                c.manual = true;
             }
-            ui.end_row();
-            ui.label(t("Окраска серого", "Grey tint"));
-            let mut tint = c.tint / 0.06 * 100.0;
-            if ui.add(Slider::new(&mut tint, 0.0..=100.0).suffix(" %").fixed_decimals(0)).changed() {
-                c.tint = tint / 100.0 * 0.06;
-                c.manual = true;
-            }
-            ui.end_row();
-            ui.label(t("Темнее", "Darker"));
-            if pct_slider(ui, &mut c.depth, 0.0..=100.0, false) {
-                c.manual = true;
-            }
-            ui.end_row();
-            ui.label(t("Цветность", "Colourfulness"));
-            if pct_slider(ui, &mut c.saturation, 0.0..=100.0, false) {
-                c.manual = true;
-            }
-            ui.end_row();
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
+
+        // Precision Prism hardware sliders
+        if prism_slider(ui, "hue", t("Оттенок", "Hue"), format!("{:.0}°", c.hue), &mut c.hue, 0.0..=360.0, true) {
+            c.manual = true;
+        }
+        let mut tint_pct = c.tint / 0.06 * 100.0;
+        if prism_slider(ui, "tint", t("Окраска", "Grey tint"), format!("{:.0} %", tint_pct), &mut tint_pct, 0.0..=100.0, false) {
+            c.tint = tint_pct / 100.0 * 0.06;
+            c.manual = true;
+        }
+        if prism_slider(ui, "depth", t("Темнее", "Darker"), format!("{:.0} %", c.depth * 100.0), &mut c.depth, 0.0..=1.0, false) {
+            c.manual = true;
+        }
+        if prism_slider(
+            ui,
+            "sat",
+            t("Цветность", "Saturation"),
+            format!("{:.0} %", c.saturation * 100.0),
+            &mut c.saturation,
+            0.0..=1.0,
+            false,
+        ) {
+            c.manual = true;
+        }
+
+        ui.add_space(8.0);
+        let half_w = ((ui.available_width() - 8.0) * 0.5).max(100.0);
         ui.horizontal(|ui| {
-            if ui.add_enabled(source.is_some(), egui::Button::new(t("Подобрать по картинке", "Match the picture"))).clicked() {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let match_btn = egui::Button::new(RichText::new(t("По картинке", "Match picture")).size(12.5).color(pal().text))
+                .fill(pal().row)
+                .stroke(Stroke::new(1.0, pal().line))
+                .corner_radius(7.0)
+                .min_size(vec2(half_w, 30.0));
+            if ui.add_enabled(source.is_some(), match_btn).clicked() {
                 from_picture = true;
             }
-            if ui.button(t("Как у Live", "Like Live")).on_hover_text(t("Обычные цвета Live", "Live's usual colours")).clicked() {
+            let live_btn = egui::Button::new(RichText::new(t("Как у Live", "Like Live")).size(12.5).color(pal().text))
+                .fill(pal().row)
+                .stroke(Stroke::new(1.0, pal().line))
+                .corner_radius(7.0)
+                .min_size(vec2(half_w, 30.0));
+            if ui.add(live_btn).on_hover_text(t("Обычные цвета Live", "Live's usual colours")).clicked() {
                 *c = Colors { manual: true, ..Colors::default() };
             }
         });
@@ -2673,42 +3030,47 @@ impl Editor {
         if let (true, Some(p)) = (from_picture, source) {
             self.colors_from(&p);
         }
-        ui.add_space(10.0);
-        section(
-            ui,
-            t("Текст поверх картинок", "Text over pictures"),
-            Some(t("Тёмная кайма вокруг текста Live, чтобы он читался на светлой картинке", "A dark rim around Live's text, so it reads on a light picture")),
-        );
-        egui::Grid::new("text").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label(t("Кайма", "Rim"));
-            pct_slider(ui, &mut self.skin_mut().readable, 0.0..=100.0, false);
-            ui.end_row();
-        });
+
+        swiss_divider(ui);
+        swiss_section(ui, "03", t("Текст поверх картинок", "Text over pictures"), None);
+        let mut rim = self.skin().readable;
+        if prism_slider(ui, "rim", t("Кайма", "Rim"), format!("{:.0} %", rim * 100.0), &mut rim, 0.0..=1.0, false) {
+            self.skin_mut().readable = rim;
+        }
     }
 
     fn central(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(pal().stage.gamma_multiply(palette::STAGE_ALPHA)).inner_margin(Margin::same(16))).show(ctx, |ui| {
-            let full = ui.available_rect_before_wrap();
-            if let Err(e) = &self.pv {
-                ui.label(RichText::new(format!("{}: {e}", t("Превью не работает", "The preview does not work"))).color(Color32::from_rgb(255, 140, 120)));
-                return;
-            }
-            let Some(fs) = self.frame.as_ref().map(|f| f.snap.size) else { return };
-            let area = Rect::from_min_max(full.min, pos2(full.max.x, (full.max.y - 84.0).max(full.min.y + 100.0)));
-            let aspect = fs[0] as f32 / fs[1].max(1) as f32;
-            let mut size = area.size();
-            if size.x / size.y > aspect {
-                size.x = size.y * aspect;
-            } else {
-                size.y = size.x / aspect;
-            }
-            let img = Rect::from_min_size(pos2(area.center().x - size.x / 2.0, area.min.y), size);
-            self.render_preview(ctx, size.x * ctx.pixels_per_point());
-            self.stage_ui(ui, img, fs);
-            let footer = Rect::from_min_max(pos2(full.min.x, img.max.y + 10.0), full.max);
-            let mut f = ui.new_child(UiBuilder::new().max_rect(footer).layout(Layout::top_down(Align::Min)));
-            self.footer(&mut f);
-        });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(Margin { left: 22, right: 16, top: 18, bottom: 14 }),
+            )
+            .show(ctx, |ui| {
+                let full = ui.available_rect_before_wrap();
+                if let Err(e) = &self.pv {
+                    ui.label(RichText::new(format!("{}: {e}", t("Превью не работает", "The preview does not work"))).color(Color32::from_rgb(255, 140, 120)));
+                    return;
+                }
+                let Some(fs) = self.frame.as_ref().map(|f| f.snap.size) else { return };
+                let footer_h = 74.0;
+                let area = Rect::from_min_max(full.min, pos2(full.max.x, (full.max.y - footer_h).max(full.min.y + 120.0)));
+                let aspect = fs[0] as f32 / fs[1].max(1) as f32;
+                let mut size = area.size();
+                if size.x / size.y > aspect {
+                    size.x = size.y * aspect;
+                } else {
+                    size.y = size.x / aspect;
+                }
+                // Center cleanly inside the Void stage
+                let top_y = area.min.y + ((area.height() - size.y) * 0.44).max(0.0);
+                let img = Rect::from_min_size(pos2(area.center().x - size.x / 2.0, top_y), size);
+                self.render_preview(ctx, size.x * ctx.pixels_per_point());
+                self.stage_ui(ui, img, fs);
+                let footer = Rect::from_min_max(pos2(img.left(), img.max.y + 14.0), pos2(img.right(), full.max.y));
+                let mut f = ui.new_child(UiBuilder::new().max_rect(footer).layout(Layout::top_down(Align::Min)));
+                self.footer(&mut f);
+            });
     }
 
     fn stage_ui(&mut self, ui: &mut egui::Ui, img: Rect, fs: [u32; 2]) {
@@ -2718,13 +3080,16 @@ impl Editor {
         let to_frame = move |p: Pos2| pos2((p.x - img.min.x) / k, (p.y - img.min.y) / k);
         let resp = ui.allocate_rect(img, Sense::click_and_drag());
         let p = pal();
-        // the preview gives off a little of the accent's light
-        ui.painter().add(egui::Shadow { offset: [0, 0], blur: 44, spread: 0, color: p.accent.gamma_multiply(0.2) }.as_shape(img, CornerRadius::ZERO));
+        // Grounded dark elevation shadow + crisp 1px architectural bezel
+        ui.painter().add(
+            egui::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(125) }
+                .as_shape(img, CornerRadius::same(10)),
+        );
         let painter = ui.painter_at(img.expand(12.0));
-        painter.rect_filled(img.expand(1.0), 0.0, p.line);
         if let Some(t) = &self.tex {
-            painter.image(t.id(), img, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+            paint_rounded_image(ui, img, t, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), CornerRadius::same(10));
         }
+        painter.rect_stroke(img, 10.0, Stroke::new(1.0, p.line), StrokeKind::Outside);
         let ctx = ui.ctx().clone();
         let files = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let hover = if files {
@@ -2859,17 +3224,17 @@ impl Editor {
         let mut open_ws = false;
         let mut open_share = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(status).color(dim));
+            ui.label(RichText::new(status).size(12.5).color(dim));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 7.0;
                 let ws_cta = match self.ws.approved_count {
-                    Some(n) if n > 0 => format!("{} ({n}) →", t("✦ Мастерская скинов", "✦ Skin Workshop")),
-                    _ => format!("{} →", t("✦ Мастерская скинов", "✦ Skin Workshop")),
+                    Some(n) if n > 0 => format!("{} ({n}) →", t("✦ Мастерская", "✦ Workshop")),
+                    _ => format!("{} →", t("✦ Мастерская", "✦ Workshop")),
                 };
-                let ws_btn = egui::Button::new(RichText::new(ws_cta).strong().color(p.title))
-                    .fill(p.accent.gamma_multiply(0.16))
-                    .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.60)))
-                    .corner_radius(8.0)
+                let ws_btn = egui::Button::new(RichText::new(ws_cta).size(12.5).strong().color(p.title))
+                    .fill(p.row)
+                    .stroke(Stroke::new(1.0, p.line))
+                    .corner_radius(7.0)
                     .min_size(vec2(0.0, 28.0));
                 if ui
                     .add(ws_btn)
@@ -2878,10 +3243,10 @@ impl Editor {
                 {
                     open_ws = true;
                 }
-                let share_btn = egui::Button::new(RichText::new(t("⬆ Поделиться", "⬆ Share")).color(p.text))
-                    .fill(p.row.gamma_multiply(0.85))
+                let share_btn = egui::Button::new(RichText::new(t("↑ Поделиться", "↑ Share")).size(12.5).color(p.text))
+                    .fill(p.row)
                     .stroke(Stroke::new(1.0, p.line))
-                    .corner_radius(8.0)
+                    .corner_radius(7.0)
                     .min_size(vec2(0.0, 28.0));
                 if ui
                     .add(share_btn)
@@ -2891,16 +3256,16 @@ impl Editor {
                     open_share = true;
                 }
                 let ai_on = self.ai.server.is_some() || (self.shot.is_some() && self.cfg.ai_api.enabled);
-                let ai_label = if ai_on { "● AI API" } else { "AI API" };
+                let ai_label = if ai_on { "● AI API" } else { "• AI API" };
                 let ai_btn = egui::Button::new(
-                    RichText::new(ai_label).color(if ai_on { Color32::from_rgb(130, 232, 165) } else { p.text }),
+                    RichText::new(ai_label).size(12.5).color(if ai_on { Color32::from_rgb(120, 232, 160) } else { p.text }),
                 )
-                .fill(p.row.gamma_multiply(0.85))
+                .fill(p.row)
                 .stroke(Stroke::new(
                     1.0,
-                    if ai_on { Color32::from_rgb(76, 196, 120) } else { p.line },
+                    if ai_on { Color32::from_rgb(66, 174, 108) } else { p.line },
                 ))
-                .corner_radius(8.0)
+                .corner_radius(7.0)
                 .min_size(vec2(0.0, 28.0));
                 if ui
                     .add(ai_btn)
@@ -3195,30 +3560,30 @@ impl Editor {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let ref_btn = egui::Button::new(RichText::new("↻").size(15.0).color(p.text))
-                            .fill(p.row.gamma_multiply(0.82))
-                            .stroke(Stroke::new(1.0, Color32::from_white_alpha(22)))
-                            .corner_radius(10.0)
-                            .min_size(vec2(34.0, 34.0));
+                        let ref_btn = egui::Button::new(RichText::new("↻").size(14.5).color(p.text))
+                            .fill(p.row)
+                            .stroke(Stroke::new(1.0, p.line))
+                            .corner_radius(7.0)
+                            .min_size(vec2(32.0, 32.0));
                         if ui.add_enabled(!self.ws.loading, ref_btn).on_hover_text(t("Обновить каталог", "Refresh catalogue")).clicked() {
                             do_refresh = true;
                         }
-                        let imp_btn = egui::Button::new(RichText::new(t("Импорт .skinlab", "Import .skinlab")).color(p.text))
-                            .fill(p.row.gamma_multiply(0.82))
-                            .stroke(Stroke::new(1.0, Color32::from_white_alpha(22)))
-                            .corner_radius(10.0)
-                            .min_size(vec2(0.0, 34.0));
+                        let imp_btn = egui::Button::new(RichText::new(t("Импорт .skinlab", "Import .skinlab")).size(12.5).color(p.text))
+                            .fill(p.row)
+                            .stroke(Stroke::new(1.0, p.line))
+                            .corner_radius(7.0)
+                            .min_size(vec2(0.0, 32.0));
                         if ui.add(imp_btn).clicked() {
                             do_import = true;
                         }
-                        let share_btn = egui::Button::new(RichText::new(t("✦ Поделиться скином", "✦ Share skin")).strong().color(p.on_fill))
+                        let share_btn = egui::Button::new(RichText::new(t("+ Поделиться скином", "+ Share skin")).size(12.5).strong().color(p.on_fill))
                             .fill(p.fill)
                             .stroke(Stroke::NONE)
-                            .corner_radius(10.0)
-                            .min_size(vec2(0.0, 34.0));
+                            .corner_radius(7.0)
+                            .min_size(vec2(0.0, 32.0));
                         let sr = ui.add(share_btn);
                         if sr.hovered() {
-                            ui.painter().rect_stroke(sr.rect, 10.0, Stroke::new(1.2, p.title), StrokeKind::Outside);
+                            ui.painter().rect_stroke(sr.rect, 7.0, Stroke::new(1.2, Color32::from_white_alpha(180)), StrokeKind::Inside);
                         }
                         if sr.clicked() {
                             do_share = true;
@@ -3336,38 +3701,48 @@ impl Editor {
                                     }
                                     ui.painter().rect_filled(
                                         cta_rect,
-                                        14.0,
-                                        if hovered { p.row.gamma_multiply(1.08) } else { p.deep.gamma_multiply(0.88) },
+                                        12.0,
+                                        if hovered { p.row } else { p.side },
                                     );
                                     ui.painter().rect_stroke(
                                         cta_rect,
-                                        14.0,
-                                        Stroke::new(
-                                            if hovered { 1.4 } else { 1.0 },
-                                            if hovered { p.accent } else { p.line },
-                                        ),
+                                        12.0,
+                                        Stroke::new(1.0, if hovered { p.accent.gamma_multiply(0.85) } else { p.line }),
                                         StrokeKind::Inside,
                                     );
+                                    let pad = 20.0;
                                     ui.painter().text(
-                                        cta_rect.center() - vec2(0.0, 20.0),
-                                        egui::Align2::CENTER_CENTER,
-                                        "✦",
-                                        FontId::proportional(24.0),
-                                        p.accent2,
+                                        pos2(cta_rect.left() + pad, cta_rect.top() + pad),
+                                        egui::Align2::LEFT_TOP,
+                                        t("01 — СООБЩЕСТВО", "01 — COMMUNITY"),
+                                        mono_font(11.0),
+                                        p.weak,
+                                    );
+                                    let rule_y = cta_rect.top() + pad + 24.0;
+                                    ui.painter().line_segment(
+                                        [pos2(cta_rect.left() + pad, rule_y), pos2(cta_rect.right() - pad, rule_y)],
+                                        Stroke::new(1.0, p.line),
                                     );
                                     ui.painter().text(
-                                        cta_rect.center() + vec2(0.0, 6.0),
-                                        egui::Align2::CENTER_CENTER,
+                                        pos2(cta_rect.left() + pad, cta_rect.bottom() - pad - 28.0),
+                                        egui::Align2::LEFT_BOTTOM,
                                         t("Поделиться своим скином", "Share your skin"),
-                                        FontId::proportional(15.5),
+                                        FontId::proportional(20.0),
                                         p.title,
                                     );
                                     ui.painter().text(
-                                        cta_rect.center() + vec2(0.0, 28.0),
-                                        egui::Align2::CENTER_CENTER,
+                                        pos2(cta_rect.left() + pad, cta_rect.bottom() - pad),
+                                        egui::Align2::LEFT_BOTTOM,
                                         t("Выложи пресет в Мастерскую для всех", "Publish your preset to the Workshop"),
-                                        FontId::proportional(12.0),
+                                        italic_font(12.5),
                                         p.weak,
+                                    );
+                                    ui.painter().text(
+                                        pos2(cta_rect.right() - pad, cta_rect.bottom() - pad - 4.0),
+                                        egui::Align2::RIGHT_BOTTOM,
+                                        "→",
+                                        FontId::proportional(20.0),
+                                        if hovered { p.accent } else { p.text },
                                     );
                                     if cta_resp.clicked() {
                                         do_share = true;
@@ -3575,16 +3950,16 @@ impl Editor {
         if !self.ws.previews.contains_key(&item.id) {
             act.fetch_previews.push((item.id.clone(), item.preview_url.clone()));
         }
-        let radius = 18u8;
+        let radius = 12u8;
         let liked = self.is_favorite(&item.id);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
 
-        // Outer ambient aura matching the selected skin's palette
+        // Clean studio elevation shadow (no loud purple aura)
         ui.painter().add(
-            egui::Shadow { offset: [0, 12], blur: 40, spread: 0, color: p.accent.gamma_multiply(0.24) }
+            egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(120) }
                 .as_shape(rect, CornerRadius::same(radius)),
         );
-        ui.painter().rect_filled(rect, radius as f32, p.deep);
+        ui.painter().rect_filled(rect, radius as f32, p.side);
 
         let has_desc = !item.description.trim().is_empty();
         let meta_h = if has_desc { 114.0 } else { 82.0 };
@@ -3618,9 +3993,9 @@ impl Editor {
             act.install = Some(item.clone());
         }
 
-        // Luminous accent rim
-        let rim = if art_resp.hovered() { p.accent } else { p.accent.gamma_multiply(0.76) };
-        ui.painter().rect_stroke(rect, radius as f32, Stroke::new(1.6, rim), StrokeKind::Inside);
+        // Crisp architectural rim
+        let rim = if art_resp.hovered() { p.accent.gamma_multiply(0.85) } else { p.line };
+        ui.painter().rect_stroke(rect, radius as f32, Stroke::new(1.0, rim), StrokeKind::Inside);
 
         // Top-left floating pills: ✦ МОЙ СКИН / ♥ В ИЗБРАННОМ / ★ ВЫБРАННЫЙ СКИН + file size
         let owned = self.is_owned(&item.id);
@@ -3722,14 +4097,16 @@ impl Editor {
                     });
                 });
         } else {
-            let install_btn = egui::Button::new(RichText::new(cta_label).size(14.5).strong().color(p.on_fill))
-                .fill(p.fill)
+            let paper = Color32::from_rgb(244, 243, 239);
+            let ink = Color32::from_rgb(11, 11, 15);
+            let install_btn = egui::Button::new(RichText::new(cta_label).size(13.5).strong().color(ink))
+                .fill(paper)
                 .stroke(Stroke::NONE)
-                .corner_radius(10.0)
-                .min_size(vec2(174.0, 40.0));
+                .corner_radius(8.0)
+                .min_size(vec2(168.0, 38.0));
             let ir = au.add_enabled(!busy_any, install_btn);
             if ir.hovered() {
-                au.painter().rect_stroke(ir.rect, 10.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
+                au.painter().rect_stroke(ir.rect, 8.0, Stroke::new(1.2, p.accent), StrokeKind::Outside);
             }
             if ir.clicked() {
                 act.install = Some(item.clone());
@@ -3822,13 +4199,17 @@ impl Editor {
             mu.add(egui::Label::new(RichText::new(desc).size(13.5).color(Color32::from_white_alpha(220))).wrap());
         }
 
-        // Title + author line (bottom-aligned for clean editorial baseline)
+        // Title + editorial italic author line
         mu.with_layout(Layout::left_to_right(Align::BOTTOM), |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            ui.add(egui::Label::new(RichText::new(&item.name).size(28.0).strong().color(Color32::WHITE)).truncate());
+            ui.add(egui::Label::new(RichText::new(&item.name).size(26.0).strong().color(Color32::WHITE)).truncate());
             ui.add(
-                egui::Label::new(RichText::new(format!("{} {}", t("от", "by"), item.author)).size(14.0).strong().color(p.accent))
-                    .truncate(),
+                egui::Label::new(
+                    RichText::new(format!("{} {}", t("от", "by"), item.author))
+                        .font(italic_font(14.5))
+                        .color(p.weak),
+                )
+                .truncate(),
             );
         });
     }
@@ -3846,7 +4227,7 @@ impl Editor {
         if !self.ws.previews.contains_key(&item.id) {
             act.fetch_previews.push((item.id.clone(), item.preview_url.clone()));
         }
-        let radius = 14u8;
+        let radius = 12u8;
         let is_fav = self.is_favorite(&item.id);
         let (card_rect, card_resp) = ui.allocate_exact_size(size, Sense::click());
         let hovered = ui.rect_contains_pointer(card_rect);
@@ -3939,8 +4320,12 @@ impl Editor {
         });
         fu.horizontal(|ui| {
             ui.add(
-                egui::Label::new(RichText::new(format!("{} {}", t("от", "by"), item.author)).small().color(Color32::from_white_alpha(188)))
-                    .truncate(),
+                egui::Label::new(
+                    RichText::new(format!("{} {}", t("от", "by"), item.author))
+                        .font(italic_font(12.0))
+                        .color(p.weak),
+                )
+                .truncate(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -4894,12 +5279,12 @@ impl Editor {
                 ui.add_space(14.0);
 
                 ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(
-                            &mut self.cfg.ai_api.enabled,
-                            RichText::new(t("Включить локальный AI API сервер", "Enable local AI API server")).strong().color(p.title),
-                        )
-                        .changed()
+                    if pill_toggle(
+                        ui,
+                        &mut self.cfg.ai_api.enabled,
+                        t("Локальный AI API сервер", "Local AI API server"),
+                    )
+                    .changed()
                     {
                         toggle_changed = true;
                     }
