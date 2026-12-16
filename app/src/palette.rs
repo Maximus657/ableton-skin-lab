@@ -11,14 +11,19 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
-/// How much each panel covers the glow behind it.
-pub const TOP_ALPHA: f32 = 0.94;
-pub const SIDE_ALPHA: f32 = 0.86;
-pub const STAGE_ALPHA: f32 = 0.78;
+/// How much each panel covers the glow behind it (verified by contrast tests).
+#[cfg(test)]
+const TOP_ALPHA: f32 = 0.94;
+#[cfg(test)]
+const SIDE_ALPHA: f32 = 0.86;
+#[cfg(test)]
+const STAGE_ALPHA: f32 = 0.78;
 
 const FADE_SECS: f32 = 0.28;
 const DITHER_W: usize = 320;
 const DITHER_H: usize = 180;
+const BLUR_W: usize = DITHER_W / 4;
+const BLUR_H: usize = DITHER_H / 4;
 
 const BAYER4: [[f32; 4]; 4] = [
     [0.0 / 16.0, 8.0 / 16.0, 2.0 / 16.0, 10.0 / 16.0],
@@ -284,9 +289,13 @@ pub fn glow_of(img: &image::RgbaImage) -> Vec<[f32; 3]> {
 }
 
 /// The window's dynamic Prism backdrop: a sculpted, gently flowing Bayer 4x4 pixel-dithered
-/// liquid-light wave driven directly by the dominant colours of the user's attached covers.
+/// liquid-light wave driven directly by the dominant colours of the user's attached covers,
+/// paired with a real-time Gaussian-blurred refraction texture for Liquid Glass panels.
 pub struct Glow {
     tex: TextureHandle,
+    blur_tex: TextureHandle,
+    refract_img: std::sync::Arc<image::RgbImage>,
+    seq: u64,
     now: Vec<[f32; 3]>,
     pub want: Vec<[f32; 3]>,
     phase: f32,
@@ -295,13 +304,14 @@ pub struct Glow {
     resize_pause: f32,
 }
 
-/// Renders the animated Bayer 4x4 ordered-dithered liquid-light wave from `[deep, primary, ice, secondary]`.
-fn glow_image(stops: &[[f32; 3]], phase: f32) -> ColorImage {
+/// Renders the crisp Bayer 4x4 ordered-dithered liquid-light wave, a smooth 80x45 refraction source,
+/// and a silky Gaussian-blurred panel texture in a single fast pass (<1 ms).
+fn glow_images(stops: &[[f32; 3]], phase: f32) -> (ColorImage, ColorImage, image::RgbImage) {
     let void = [9.0f32, 9.0, 12.0];
     let deep = stops.first().copied().unwrap_or([18.0, 24.0, 48.0]);
     let primary = stops.get(1).copied().unwrap_or([48.0, 108.0, 255.0]);
     let ice = stops.get(2).copied().unwrap_or([198.0, 218.0, 255.0]);
-    let secondary = stops.get(3).copied().unwrap_or([255.0, 92.0, 56.0]);
+    let secondary = stops.get(3).copied().unwrap_or([255, 92, 56].map(|v| v as f32));
     let hot = [
         (secondary[0] * 0.68 + 255.0 * 0.32).min(255.0),
         (secondary[1] * 0.68 + 248.0 * 0.32).min(255.0),
@@ -312,40 +322,48 @@ fn glow_image(stops: &[[f32; 3]], phase: f32) -> ColorImage {
         [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
     };
 
-    // Precompute per-column terms so the animated Bayer pass stays blazing fast (<1 ms)
+    // Precompute per-column terms so the animated Bayer + blur pass stays blazing fast (<1 ms)
     let mut xs = [0.0f32; DITHER_W];
     let mut x_warp_y = [0.0f32; DITHER_W];
     let mut x_mask = [0.0f32; DITHER_W];
     let mut x_env2 = [0.0f32; DITHER_W];
     let mut x_core2 = [0.0f32; DITHER_W];
     let mut x_curve2 = [0.0f32; DITHER_W];
+    let mut x_env3 = [0.0f32; DITHER_W];
     let t = phase;
     let drift_x = 0.032 * (t * 0.55).sin();
     let drift_y2 = 0.075 * (t * 0.62 + 0.9).sin();
+    let cx3 = 0.16 + 0.05 * (t * 0.44 + 1.4).sin();
+    let cy3 = 0.44 + 0.10 * (t * 0.52).cos();
 
     for px in 0..DITHER_W {
         let x = (px as f32 + 0.5) / DITHER_W as f32;
         xs[px] = x;
         x_warp_y[px] = 0.034 * (x * 4.6 - t * 0.85).cos() + 0.016 * (x * 7.8 + t * 0.52).sin();
-        let left_fade = ((x - 0.16) / 0.25).clamp(0.0, 1.0);
+        let left_fade = ((x - 0.12) / 0.24).clamp(0.0, 1.0);
         let left_fade = left_fade * left_fade * (3.0 - 2.0 * left_fade);
         let right_fade = ((1.06 - x) / 0.22).clamp(0.0, 1.0);
         x_mask[px] = left_fade * right_fade;
 
         let cx2 = 0.68 + 0.04 * (t * 0.48).cos();
-        x_env2[px] = (-(((x - cx2) / 0.20).powi(2))).exp();
+        x_env2[px] = (-(((x - cx2) / 0.22).powi(2))).exp();
         x_core2[px] = (-(((x - (cx2 + 0.02)) / 0.12).powi(2))).exp();
         x_curve2[px] = 0.58 + drift_y2 - 0.15 * (x - cx2) + 0.048 * (x * 5.1 + t * 0.92).sin();
+        x_env3[px] = (-(((x - cx3) / 0.20).powi(2))).exp();
     }
 
     let mut bytes = Vec::with_capacity(DITHER_W * DITHER_H * 3);
+    let mut down = vec![[0.0f32; 3]; BLUR_W * BLUR_H];
+
     for py in 0..DITHER_H {
         let y = (py as f32 + 0.5) / DITHER_H as f32;
         let y_warp_x = 0.046 * (y * 4.8 - t * 0.95).sin() + 0.022 * (y * 8.2 + t * 0.65).cos();
         let curve1_base = 0.44 + drift_x + 0.24 * y + 0.062 * (y * 3.5 - t * 0.82).sin();
         let core1_y = (1.0 - (y - (0.38 + 0.10 * (t * 0.5).sin())).abs() * 1.12).clamp(0.0, 1.0);
-        let footer_y = ((y - 0.71) / 0.14).clamp(0.0, 1.0);
+        let footer_y = ((y - 0.78) / 0.14).clamp(0.0, 1.0);
+        let y_env3 = (-(((y - cy3) / 0.34).powi(2))).exp();
         let bayer_row = &BAYER4[py & 3];
+        let by = py >> 2;
 
         for px in 0..DITHER_W {
             let x = xs[px];
@@ -354,19 +372,22 @@ fn glow_image(stops: &[[f32; 3]], phase: f32) -> ColorImage {
 
             // Primary sweeping liquid-light ribbon (Accent 1 + Ice core)
             let d1 = (wx - curve1_base).abs();
-            let e1 = (-((d1 / 0.15).powi(2))).exp();
+            let e1 = (-((d1 / 0.155).powi(2))).exp();
             let core1 = (-((d1 / 0.064).powi(2))).exp() * core1_y;
 
             // Secondary crossing liquid ribbon (Accent 2 from attached covers)
             let d2 = (wy - x_curve2[px]).abs();
-            let e2 = (-((d2 / 0.155).powi(2))).exp() * x_env2[px];
+            let e2 = (-((d2 / 0.16).powi(2))).exp() * x_env2[px];
             let core2 = (-((d2 / 0.068).powi(2))).exp() * x_core2[px];
 
-            let footer_guard = 1.0 - ((0.64 - x) / 0.16).clamp(0.0, 1.0) * footer_y;
+            // Soft left-field ambient nebula so ultrawide Liquid Glass cards refract light across the full width
+            let e3 = x_env3[px] * y_env3 * 0.56;
+
+            let footer_guard = 1.0 - ((0.52 - x) / 0.18).clamp(0.0, 1.0) * footer_y * 0.55;
             let mask = x_mask[px] * footer_guard;
 
-            let w1 = (e1 * mask).clamp(0.0, 1.0);
-            let w2 = (e2 * mask * 1.15).clamp(0.0, 1.0);
+            let w1 = (e1 * mask + e3 * footer_guard * 0.65).clamp(0.0, 1.0);
+            let w2 = (e2 * mask * 1.15 + e3 * footer_guard * 0.35).clamp(0.0, 1.0);
             let total = (w1 + w2).clamp(0.0, 1.0);
 
             let c1 = if core1 > 0.01 {
@@ -377,6 +398,13 @@ fn glow_image(stops: &[[f32; 3]], phase: f32) -> ColorImage {
             let c2 = lerp3(secondary, hot, (core2 * 0.45).clamp(0.0, 1.0));
             let mix2 = (w2 / (w1 + w2 + 1e-4)).clamp(0.0, 1.0);
             let wave_rgb = lerp3(c1, c2, mix2.powf(0.80));
+
+            // Smooth pre-dither colour accumulated into 80x45 Liquid Glass refraction buffer
+            let smooth = lerp3(void, wave_rgb, total.powf(0.82));
+            let cell = &mut down[by * BLUR_W + (px >> 2)];
+            cell[0] += smooth[0] * (1.0 / 16.0);
+            cell[1] += smooth[1] * (1.0 / 16.0);
+            cell[2] += smooth[2] * (1.0 / 16.0);
 
             // Ordered Bayer 4x4 halftone dots locked to pixel grid while liquid light flows underneath
             let bayer = bayer_row[px & 3];
@@ -391,14 +419,89 @@ fn glow_image(stops: &[[f32; 3]], phase: f32) -> ColorImage {
             }
         }
     }
-    ColorImage::from_rgb([DITHER_W, DITHER_H], &bytes)
+
+    // Capture smooth un-blurred 80x45 wave before heavy Gaussian blur for crisp <lg-button>/<lg-navbar> refraction
+    let mut refract_bytes = Vec::with_capacity(BLUR_W * BLUR_H * 3);
+    for px in &down {
+        for &ch in px {
+            refract_bytes.push(ch.clamp(0.0, 255.0).round() as u8);
+        }
+    }
+    let refract_rgb = image::RgbImage::from_raw(BLUR_W as u32, BLUR_H as u32, refract_bytes)
+        .unwrap_or_else(|| image::RgbImage::new(BLUR_W as u32, BLUR_H as u32));
+
+    // Three separable 5-tap Gaussian passes on 80x45 -> silky ~32px frosted Liquid Glass blur
+    let mut tmp = vec![[0.0f32; 3]; BLUR_W * BLUR_H];
+    for _ in 0..3 {
+        // Horizontal pass
+        for y in 0..BLUR_H {
+            let row = y * BLUR_W;
+            for x in 0..BLUR_W {
+                let xm2 = x.saturating_sub(2);
+                let xm1 = x.saturating_sub(1);
+                let xp1 = (x + 1).min(BLUR_W - 1);
+                let xp2 = (x + 2).min(BLUR_W - 1);
+                let mut acc = [0.0f32; 3];
+                for c in 0..3 {
+                    acc[c] = (down[row + xm2][c]
+                        + down[row + xm1][c] * 4.0
+                        + down[row + x][c] * 6.0
+                        + down[row + xp1][c] * 4.0
+                        + down[row + xp2][c])
+                        * (1.0 / 16.0);
+                }
+                tmp[row + x] = acc;
+            }
+        }
+        // Vertical pass
+        for y in 0..BLUR_H {
+            let ym2 = y.saturating_sub(2) * BLUR_W;
+            let ym1 = y.saturating_sub(1) * BLUR_W;
+            let y0 = y * BLUR_W;
+            let yp1 = (y + 1).min(BLUR_H - 1) * BLUR_W;
+            let yp2 = (y + 2).min(BLUR_H - 1) * BLUR_W;
+            for x in 0..BLUR_W {
+                let mut acc = [0.0f32; 3];
+                for c in 0..3 {
+                    acc[c] = (tmp[ym2 + x][c]
+                        + tmp[ym1 + x][c] * 4.0
+                        + tmp[y0 + x][c] * 6.0
+                        + tmp[yp1 + x][c] * 4.0
+                        + tmp[yp2 + x][c])
+                        * (1.0 / 16.0);
+                }
+                down[y0 + x] = acc;
+            }
+        }
+    }
+
+    // Rich optical vibrancy without milky grey lift (keeps Liquid Glass deep crystal-clear)
+    let mut blur_bytes = Vec::with_capacity(BLUR_W * BLUR_H * 3);
+    for px in &down {
+        let luma = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
+        for &ch in px {
+            let boosted = (luma + (ch - luma) * 1.38) * 1.08;
+            blur_bytes.push(boosted.clamp(0.0, 255.0).round() as u8);
+        }
+    }
+
+    (
+        ColorImage::from_rgb([DITHER_W, DITHER_H], &bytes),
+        ColorImage::from_rgb([BLUR_W, BLUR_H], &blur_bytes),
+        refract_rgb,
+    )
 }
 
 impl Glow {
     pub fn new(ctx: &egui::Context, cells: Vec<[f32; 3]>) -> Glow {
-        let tex = ctx.load_texture("glow", glow_image(&cells, 0.0), TextureOptions::NEAREST);
+        let (dither, blur, refract_rgb) = glow_images(&cells, 0.0);
+        let tex = ctx.load_texture("glow", dither, TextureOptions::NEAREST);
+        let blur_tex = ctx.load_texture("glow_blur", blur, TextureOptions::LINEAR);
         Glow {
             tex,
+            blur_tex,
+            refract_img: std::sync::Arc::new(refract_rgb),
+            seq: 1,
             want: cells.clone(),
             now: cells,
             phase: 0.0,
@@ -406,6 +509,16 @@ impl Glow {
             last_rect: Rect::NOTHING,
             resize_pause: 0.0,
         }
+    }
+
+    /// Texture handle of the live Gaussian-blurred backdrop for large frosted panels.
+    pub fn blur_id(&self) -> egui::TextureId {
+        self.blur_tex.id()
+    }
+
+    /// Smooth RGB source image + sequence counter for exact per-pixel Liquid Glass lens refraction.
+    pub fn refract_source(&self) -> (u64, std::sync::Arc<image::RgbImage>) {
+        (self.seq, std::sync::Arc::clone(&self.refract_img))
     }
 
     pub fn paint(&mut self, ctx: &egui::Context, painter: &egui::Painter, dt: f32, animate: bool, focused: bool) {
@@ -443,13 +556,21 @@ impl Glow {
             let interval = if focused { 1.0 / 24.0 } else { 1.0 / 8.0 };
             if dirty || self.since_frame >= interval {
                 self.since_frame = 0.0;
-                self.tex.set(glow_image(&self.now, self.phase), TextureOptions::NEAREST);
+                let (dither, blur, refract_rgb) = glow_images(&self.now, self.phase);
+                self.tex.set(dither, TextureOptions::NEAREST);
+                self.blur_tex.set(blur, TextureOptions::LINEAR);
+                self.refract_img = std::sync::Arc::new(refract_rgb);
+                self.seq = self.seq.wrapping_add(1);
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(if focused { 42 } else { 125 }));
         } else if resizing && animate {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         } else if dirty && !resizing {
-            self.tex.set(glow_image(&self.now, self.phase), TextureOptions::NEAREST);
+            let (dither, blur, refract_rgb) = glow_images(&self.now, self.phase);
+            self.tex.set(dither, TextureOptions::NEAREST);
+            self.blur_tex.set(blur, TextureOptions::LINEAR);
+            self.refract_img = std::sync::Arc::new(refract_rgb);
+            self.seq = self.seq.wrapping_add(1);
             ctx.request_repaint();
         }
         painter.image(self.tex.id(), screen, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);

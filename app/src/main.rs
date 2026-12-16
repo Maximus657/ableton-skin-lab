@@ -9,6 +9,7 @@ mod ai_api;
 mod config;
 mod editor;
 mod engine;
+mod glass;
 mod icon;
 mod lang;
 mod live;
