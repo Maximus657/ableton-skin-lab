@@ -1,6 +1,8 @@
 # build output and the exe (it goes to Releases)
 /app/target/
 *.exe
+/site/node_modules/
+/site/dist/
 
 # local only: test pictures, prototype scripts and notes, screenshots, sample themes
 /картинки/
