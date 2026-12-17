@@ -1,9 +1,10 @@
 :root {
-  --bg: #0f0f0f;
-  --text: #ededed;
-  --muted: #8a8a8a;
-  --line: #262626;
-  --accent: #ff5a3c;
+  --bg: #07070c;
+  --text: #eeedf5;
+  --muted: #8c8a9e;
+  --line: #1f1d2b;
+  --violet: #a68cff;
+  --lime: #d4ff3c;
   --max: 1120px;
 }
 
@@ -34,6 +35,50 @@ img {
 
 .muted {
   color: var(--muted);
+}
+
+/* animated dither band (same look as the app background) */
+.top {
+  position: relative;
+  overflow: hidden;
+}
+
+.top > .nav,
+.top > main {
+  position: relative;
+  z-index: 1;
+}
+
+.wave {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  z-index: 0;
+  pointer-events: none;
+  -webkit-mask-image: linear-gradient(to bottom, #000 62%, transparent);
+  mask-image: linear-gradient(to bottom, #000 62%, transparent);
+}
+
+.final {
+  position: relative;
+  overflow: hidden;
+}
+
+.final > .wave {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 35%, #000 70%, transparent);
+  mask-image: linear-gradient(to bottom, transparent, #000 35%, #000 70%, transparent);
+}
+
+.final > h2,
+.final > .btn {
+  position: relative;
+  z-index: 1;
+}
+
+.final > h2 {
+  text-shadow: -2px 0 rgba(123, 92, 255, 0.7), 2px 0 rgba(212, 255, 60, 0.4), 0 2px 28px rgba(0, 0, 0, 0.9);
 }
 
 /* nav */
@@ -89,16 +134,18 @@ img {
 /* buttons */
 .btn {
   display: inline-block;
-  background: var(--accent);
-  color: #111 !important;
+  background: var(--lime);
+  color: #0a0a0f !important;
   font-weight: 500;
   text-decoration: none;
   padding: 13px 22px;
   border-radius: 6px;
+  box-shadow: -2px 0 0 rgba(123, 92, 255, 0.9);
+  transition: box-shadow 0.15s ease;
 }
 
 .btn:hover {
-  filter: brightness(1.08);
+  box-shadow: -3px 0 0 #7b5cff, 3px 0 0 rgba(255, 255, 255, 0.85);
 }
 
 .btn.small {
@@ -114,7 +161,7 @@ main {
 }
 
 .hero {
-  padding: 96px 0 48px;
+  padding: 112px 0 150px;
   max-width: 760px;
 }
 
@@ -123,6 +170,8 @@ h1 {
   line-height: 1.02;
   font-weight: 500;
   letter-spacing: -0.02em;
+  /* the logo's chromatic split */
+  text-shadow: -2px 0 rgba(123, 92, 255, 0.75), 2px 0 rgba(212, 255, 60, 0.45);
 }
 
 h2 {
@@ -140,7 +189,7 @@ h3 {
 .lead {
   margin-top: 20px;
   font-size: 20px;
-  color: #bdbdbd;
+  color: #c2c0d2;
   max-width: 620px;
 }
 
@@ -162,6 +211,12 @@ h3 {
 }
 
 /* compare */
+.compare-wrap {
+  margin-top: -64px;
+  position: relative;
+  z-index: 2;
+}
+
 .compare-wrap figcaption {
   margin-top: 14px;
   display: flex;
@@ -274,7 +329,7 @@ h3 {
 .steps .num {
   display: block;
   font-size: 13px;
-  color: var(--accent);
+  color: var(--violet);
   margin-bottom: 14px;
   font-variant-numeric: tabular-nums;
 }
@@ -313,7 +368,7 @@ h3 {
 .text-link {
   display: inline-block;
   margin-top: 32px;
-  color: var(--accent);
+  color: var(--violet);
   text-decoration: none;
 }
 
@@ -369,7 +424,8 @@ h3 {
 
 /* final */
 .final {
-  padding: 140px 0 120px;
+  margin-top: 60px;
+  padding: 190px 24px 170px;
   text-align: center;
 }
 
@@ -389,6 +445,9 @@ h3 {
 }
 
 @media (max-width: 820px) {
+  .wave {
+    opacity: 0.55;
+  }
   .nav nav a:not(.btn) {
     display: none;
   }

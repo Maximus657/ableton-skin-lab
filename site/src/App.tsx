@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { COPY, DOWNLOAD_URL, GITHUB_URL, SKINS, WORKSHOP_API, type Lang } from './i18n';
+import { DitherWave } from './DitherWave';
 
 interface WorkshopSkin {
   id: string;
@@ -117,6 +118,8 @@ export function App() {
 
   return (
     <>
+      <div className="top">
+      <DitherWave className="wave" />
       <header className="nav">
         <a href="#" className="brand">
           <img src="./assets/icon.png" alt="" width={24} height={24} />
@@ -146,6 +149,10 @@ export function App() {
             <span className="muted">{t.meta}</span>
           </div>
         </section>
+      </main>
+      </div>
+
+      <main>
 
         <Compare lang={lang} />
 
@@ -187,14 +194,15 @@ export function App() {
             ))}
           </dl>
         </section>
-
-        <section className="final">
-          <h2>{t.title}</h2>
-          <a className="btn" href={DOWNLOAD_URL}>
-            {t.cta}
-          </a>
-        </section>
       </main>
+
+      <section className="final">
+        <DitherWave className="wave" flip />
+        <h2>{t.title}</h2>
+        <a className="btn" href={DOWNLOAD_URL}>
+          {t.cta}
+        </a>
+      </section>
 
       <footer className="footer">
         <span>
