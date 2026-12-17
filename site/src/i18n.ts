@@ -5,10 +5,11 @@ export const GITHUB_URL = 'https://github.com/Maximus657/ableton-skin-lab';
 export const WORKSHOP_API = 'https://ableton-skin-lab-workshop.ableton-skin-lab.workers.dev/api/skins?sort=popular&limit=250';
 
 export const SKINS = [
-  { id: 'scarlet', name: 'Scarlet Rain', image: './assets/after-scarlet.webp' },
-  { id: 'makima', name: 'Makima Velvet', image: './assets/after-makima.webp' },
-  { id: 'ultraviolet', name: 'Ultraviolet', image: './assets/after-ultraviolet.webp' },
-  { id: 'musashi', name: 'Gold Leaf', image: './assets/after-gold-ink.webp' },
+  { id: 'outrun', name: 'Outrun Sunset', image: './assets/skin-outrun.webp' },
+  { id: 'neon-city', name: 'Neon City', image: './assets/skin-neon-city.webp' },
+  { id: 'sakura', name: 'Sakura Moon', image: './assets/skin-sakura.webp' },
+  { id: 'jellyfish', name: 'Abyssal Jellyfish', image: './assets/skin-jellyfish.webp' },
+  { id: 'acid-eyes', name: 'Acid Eyes', image: './assets/skin-acid-eyes.webp' },
 ];
 
 export const COPY = {

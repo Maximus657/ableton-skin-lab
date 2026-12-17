@@ -16,6 +16,13 @@ function Compare({ lang }: { lang: Lang }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const dragging = useRef(false);
 
+  useEffect(() => {
+    SKINS.forEach((s) => {
+      const img = new Image();
+      img.src = s.image;
+    });
+  }, []);
+
   const move = useCallback((x: number) => {
     const r = ref.current?.getBoundingClientRect();
     if (!r) return;
