@@ -1,298 +1,207 @@
-import { useEffect, useState } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
-import { Cpu, Download, Github, Layers, ShieldCheck, Sparkles, X } from 'lucide-react';
-import { COPY, HERO_PRESETS, type Lang, type PresetSkin } from './i18n';
-import { PrismBackdrop } from './components/PrismBackdrop';
-import { BeforeAfterStage } from './components/BeforeAfterStage';
-import { WorkshopGallery } from './components/WorkshopGallery';
-import { AgentTraceDemo } from './components/AgentTraceDemo';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { COPY, DOWNLOAD_URL, GITHUB_URL, SKINS, WORKSHOP_API, type Lang } from './i18n';
 
-const DOWNLOAD_URL = 'https://github.com/Maximus657/ableton-skin-lab/releases/latest/download/AbletonSkinLab.exe';
-const GITHUB_URL = 'https://github.com/Maximus657/ableton-skin-lab';
+interface WorkshopSkin {
+  id: string;
+  name: string;
+  author: string;
+  preview_url: string;
+}
+
+function Compare({ lang }: { lang: Lang }) {
+  const t = COPY[lang];
+  const [skin, setSkin] = useState(SKINS[0]);
+  const [pct, setPct] = useState(50);
+  const ref = useRef<HTMLDivElement | null>(null);
+  const dragging = useRef(false);
+
+  const move = useCallback((x: number) => {
+    const r = ref.current?.getBoundingClientRect();
+    if (!r) return;
+    setPct(Math.max(0, Math.min(100, ((x - r.left) / r.width) * 100)));
+  }, []);
+
+  return (
+    <figure className="compare-wrap">
+      <div
+        ref={ref}
+        className="compare"
+        onPointerDown={(e) => {
+          dragging.current = true;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          move(e.clientX);
+        }}
+        onPointerMove={(e) => dragging.current && move(e.clientX)}
+        onPointerUp={() => (dragging.current = false)}
+        role="slider"
+        aria-valuenow={Math.round(pct)}
+        aria-label={t.drag}
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowLeft') setPct((p) => Math.max(0, p - 5));
+          if (e.key === 'ArrowRight') setPct((p) => Math.min(100, p + 5));
+        }}
+      >
+        <img src="./assets/hero-before.webp" alt={t.before} draggable={false} />
+        <img
+          src={skin.image}
+          alt={skin.name}
+          draggable={false}
+          style={{ clipPath: `inset(0 0 0 ${pct}%)` }}
+        />
+        <div className="compare-line" style={{ left: `${pct}%` }}>
+          <span className="compare-knob" />
+        </div>
+        <span className="compare-label left">{t.before}</span>
+        <span className="compare-label right">{skin.name}</span>
+      </div>
+      <figcaption>
+        <span className="muted">{t.drag}</span>
+        <span className="skin-tabs">
+          {SKINS.map((s) => (
+            <button key={s.id} type="button" aria-pressed={s.id === skin.id} onClick={() => setSkin(s)}>
+              {s.name}
+            </button>
+          ))}
+        </span>
+      </figcaption>
+    </figure>
+  );
+}
+
+function Workshop({ lang }: { lang: Lang }) {
+  const t = COPY[lang];
+  const [skins, setSkins] = useState<WorkshopSkin[]>([]);
+  const [total, setTotal] = useState(107);
+
+  useEffect(() => {
+    fetch(WORKSHOP_API)
+      .then((r) => r.json())
+      .then((d) => {
+        const list: WorkshopSkin[] = Array.isArray(d?.skins) ? d.skins : [];
+        setTotal(list.length || 107);
+        setSkins(list.filter((s) => !/^(мой скин|my skin)$/i.test(s.name.trim())).slice(0, 9));
+      })
+      .catch(() => {});
+  }, []);
+
+  return (
+    <section id="workshop" className="section">
+      <h2>{t.wsTitle}</h2>
+      <p className="lead narrow">{t.wsLead(total)}</p>
+      <div className="grid">
+        {skins.map((s) => (
+          <article key={s.id} className="tile">
+            <img src={s.preview_url} alt={s.name} loading="lazy" />
+            <div className="tile-text">
+              <span>{s.name}</span>
+              <span className="muted">{s.author}</span>
+            </div>
+          </article>
+        ))}
+      </div>
+      <a className="text-link" href={DOWNLOAD_URL}>
+        {t.wsMore} →
+      </a>
+    </section>
+  );
+}
 
 export function App() {
-  const [lang, setLang] = useState<Lang>(() =>
-    typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('ru') ? 'ru' : 'en'
-  );
-  const [preset, setPreset] = useState<PresetSkin>(HERO_PRESETS[0]);
-  const [wsCount, setWsCount] = useState<number>(107);
-  const [showSmart, setShowSmart] = useState(false);
-
+  const [lang, setLang] = useState<Lang>(() => (navigator.language.toLowerCase().startsWith('ru') ? 'ru' : 'en'));
   const t = COPY[lang];
 
   useEffect(() => {
-    document.documentElement.style.setProperty('--accent', preset.accent);
-    document.documentElement.style.setProperty('--accent2', preset.accent2);
-  }, [preset]);
-
-  const featIcons = [Layers, Sparkles, Cpu];
+    document.documentElement.lang = lang;
+  }, [lang]);
 
   return (
     <>
-      <PrismBackdrop preset={preset} />
-
-      {/* Floating Liquid Glass Topbar */}
-      <div className="container" style={{ paddingTop: 6 }}>
-        <header className="topbar lg-panel">
-          <a
-            href="#"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: 10, textDecoration: 'none', color: '#fff', fontWeight: 700, fontSize: 15 }}
-          >
-            <img src="./assets/icon.png" alt="Ableton Skin Lab" width={30} height={30} style={{ borderRadius: 8 }} />
-            <span>Ableton Skin Lab</span>
+      <header className="nav">
+        <a href="#" className="brand">
+          <img src="./assets/icon.png" alt="" width={24} height={24} />
+          Ableton Skin Lab
+        </a>
+        <nav>
+          <a href="#workshop">{t.nav.workshop}</a>
+          <a href="#faq">{t.nav.faq}</a>
+          <a href={GITHUB_URL}>GitHub</a>
+          <button type="button" className="lang" onClick={() => setLang(lang === 'ru' ? 'en' : 'ru')}>
+            {lang === 'ru' ? 'EN' : 'RU'}
+          </button>
+          <a className="btn small" href={DOWNLOAD_URL}>
+            {t.nav.download}
           </a>
+        </nav>
+      </header>
 
-          <nav className="topbar-links" style={{ display: 'inline-flex', alignItems: 'center', gap: 22, fontSize: 13.5 }}>
-            <a href="#features" style={{ color: 'rgba(255,255,255,0.76)', textDecoration: 'none' }}>
-              {t.navFeatures}
+      <main>
+        <section className="hero">
+          <h1>{t.title}</h1>
+          <p className="lead">{t.lead}</p>
+          <div className="hero-cta">
+            <a className="btn" href={DOWNLOAD_URL}>
+              {t.cta}
             </a>
-            <a href="#workshop" style={{ color: 'rgba(255,255,255,0.76)', textDecoration: 'none' }}>
-              {t.navWorkshop} · {wsCount}
-            </a>
-            <a href="#ai" style={{ color: 'rgba(255,255,255,0.76)', textDecoration: 'none' }}>
-              {t.navAi}
-            </a>
-          </nav>
+            <span className="muted">{t.meta}</span>
+          </div>
+        </section>
 
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-            <div className="lg-navbar" style={{ padding: 3 }}>
-              {(['en', 'ru'] as const).map((code) => (
-                <button
-                  key={code}
-                  type="button"
-                  data-active={lang === code}
-                  className="lg-nav-item"
-                  style={{ padding: '5px 10px', fontSize: 11.5 }}
-                  onClick={() => setLang(code)}
-                >
-                  {lang === code && (
-                    <motion.span
-                      layoutId="lang-pill"
-                      className="lg-nav-indicator"
-                      transition={{ type: 'spring', stiffness: 480, damping: 34 }}
-                    />
-                  )}
-                  {code.toUpperCase()}
-                </button>
+        <Compare lang={lang} />
+
+        <section className="section">
+          <h2>{t.stepsTitle}</h2>
+          <ol className="steps">
+            {t.steps.map(([title, body], i) => (
+              <li key={title}>
+                <span className="num">{String(i + 1).padStart(2, '0')}</span>
+                <h3>{title}</h3>
+                <p>{body}</p>
+              </li>
+            ))}
+          </ol>
+        </section>
+
+        <Workshop lang={lang} />
+
+        <section className="section editor">
+          <div>
+            <h2>{t.editorTitle}</h2>
+            <ul className="points">
+              {t.editorPoints.map((p) => (
+                <li key={p}>{p}</li>
               ))}
-            </div>
-
-            <a href={DOWNLOAD_URL} className="lg-pill lg-cta" style={{ padding: '8px 16px', fontSize: 13, fontWeight: 600 }}>
-              <Download size={14} /> {t.navDownload}
-            </a>
+            </ul>
           </div>
-        </header>
-      </div>
-
-      <main className="container">
-        {/* HERO */}
-        <section className="hero-section">
-          <motion.div
-            initial={{ opacity: 0, y: 14 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.45 }}
-            className="hero-badge lg-panel"
-          >
-            <span className="pulse-dot" />
-            <span>{t.badge}</span>
-          </motion.div>
-
-          <motion.h1
-            className="hero-title"
-            initial={{ opacity: 0, y: 18 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.55, delay: 0.05 }}
-          >
-            {t.heroLine1}
-            <br />
-            <span className="font-serif-italic" style={{ fontWeight: 400, letterSpacing: '-0.01em' }}>
-              {t.heroLine2}
-            </span>
-          </motion.h1>
-
-          <motion.p
-            className="hero-subtitle"
-            initial={{ opacity: 0, y: 16 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.55, delay: 0.1 }}
-          >
-            {t.heroSub}
-          </motion.p>
-
-          <motion.div
-            className="hero-actions"
-            initial={{ opacity: 0, y: 16 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.55, delay: 0.15 }}
-          >
-            <a href={DOWNLOAD_URL} className="lg-pill lg-cta" style={{ padding: '14px 28px', fontSize: 15, fontWeight: 700 }}>
-              <Download size={17} /> {t.ctaDownload}
-            </a>
-            <a
-              href={GITHUB_URL}
-              target="_blank"
-              rel="noreferrer"
-              className="lg-pill"
-              style={{ padding: '14px 22px', fontSize: 14.5, fontWeight: 600 }}
-            >
-              <Github size={16} /> {t.ctaGithub}
-            </a>
-          </motion.div>
-
-          <div className="trust-row">
-            <span className="trust-item">
-              <ShieldCheck size={14} color="#4ee082" /> {t.trust1}
-            </span>
-            <span className="trust-item">· {t.trust2}</span>
-            <span className="trust-item">· {t.trust3}</span>
-            <span className="trust-item">· {t.trust4}</span>
-            <button
-              type="button"
-              onClick={() => setShowSmart(true)}
-              style={{
-                background: 'none',
-                border: 'none',
-                color: 'var(--accent)',
-                cursor: 'pointer',
-                fontSize: 12.5,
-                textDecoration: 'underline',
-              }}
-            >
-              {t.smartscreenLink}
-            </button>
-          </div>
-
-          <BeforeAfterStage lang={lang} preset={preset} onSelectPreset={setPreset} />
+          <img src="./assets/app-editor.webp" alt="Ableton Skin Lab editor" loading="lazy" />
         </section>
 
-        {/* FEATURES */}
-        <section id="features" className="section">
-          <div className="section-kicker">{t.featKicker}</div>
-          <h2 className="section-title">{t.featTitle}</h2>
-          <p className="section-sub">{t.featSub}</p>
-
-          <div className="bento-grid">
-            {t.feats.map((f, i) => {
-              const IconComp = featIcons[i];
-              return (
-                <motion.div
-                  key={f.title}
-                  className="bento-card lg-panel"
-                  initial={{ opacity: 0, y: 20 }}
-                  whileInView={{ opacity: 1, y: 0 }}
-                  viewport={{ once: true, amount: 0.25 }}
-                  transition={{ duration: 0.42, delay: i * 0.08 }}
-                >
-                  <div className="bento-icon">
-                    <IconComp size={20} />
-                  </div>
-                  <h3 style={{ fontSize: 18, fontWeight: 700 }}>{f.title}</h3>
-                  <p style={{ fontSize: 14, color: 'rgba(218,218,236,0.74)', lineHeight: 1.58 }}>{f.desc}</p>
-                </motion.div>
-              );
-            })}
-          </div>
+        <section id="faq" className="section">
+          <h2>{t.faqTitle}</h2>
+          <dl className="faq">
+            {t.faq.map(([q, a]) => (
+              <div key={q}>
+                <dt>{q}</dt>
+                <dd>{a}</dd>
+              </div>
+            ))}
+          </dl>
         </section>
 
-        {/* LIVE WORKSHOP */}
-        <WorkshopGallery lang={lang} onCountLoaded={setWsCount} />
-
-        {/* AFFECTUI-INSPIRED AI / MCP TRACE */}
-        <AgentTraceDemo lang={lang} />
-
-        {/* FOOTER */}
-        <footer
-          style={{
-            marginTop: 72,
-            padding: '28px 0 54px',
-            borderTop: '1px solid rgba(255,255,255,0.1)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: 14,
-            fontSize: 13,
-            color: 'var(--muted)',
-          }}
-        >
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-            <img src="./assets/icon.png" alt="" width={22} height={22} style={{ borderRadius: 6 }} />
-            <span>
-              Ableton Skin Lab · {t.footerMade}{' '}
-              <a
-                href="https://www.youtube.com/@blueberry.4677"
-                target="_blank"
-                rel="noreferrer"
-                style={{ color: '#fff', textDecoration: 'none' }}
-              >
-                blueberry
-              </a>
-            </span>
-          </div>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 16 }}>
-            <span>{t.footerOpen}</span>
-            <a href={GITHUB_URL} target="_blank" rel="noreferrer" style={{ color: 'var(--accent)', textDecoration: 'none' }}>
-              GitHub →
-            </a>
-          </div>
-        </footer>
+        <section className="final">
+          <h2>{t.title}</h2>
+          <a className="btn" href={DOWNLOAD_URL}>
+            {t.cta}
+          </a>
+        </section>
       </main>
 
-      {/* SmartScreen Info Modal */}
-      <AnimatePresence>
-        {showSmart && (
-          <motion.div
-            className="modal-backdrop"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => setShowSmart(false)}
-          >
-            <motion.div
-              className="lg-panel"
-              style={{ maxWidth: 500, width: '100%', borderRadius: 20, padding: 24 }}
-              initial={{ opacity: 0, scale: 0.94, y: 12 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.95 }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 17 }}>
-                  <ShieldCheck size={18} color="#4ee082" /> {t.smartTitle}
-                </div>
-                <button
-                  type="button"
-                  className="lg-pill"
-                  style={{ width: 30, height: 30, padding: 0 }}
-                  onClick={() => setShowSmart(false)}
-                >
-                  <X size={14} />
-                </button>
-              </div>
-              <p style={{ fontSize: 14, lineHeight: 1.6, color: 'rgba(230,230,245,0.82)' }}>{t.smartBody}</p>
-              <div style={{ marginTop: 18, display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-                <a
-                  href={GITHUB_URL}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="lg-pill"
-                  style={{ padding: '8px 16px', fontSize: 13 }}
-                >
-                  <Github size={14} /> GitHub
-                </a>
-                <button
-                  type="button"
-                  className="lg-pill lg-cta"
-                  style={{ padding: '8px 18px', fontSize: 13, fontWeight: 600 }}
-                  onClick={() => setShowSmart(false)}
-                >
-                  {t.close}
-                </button>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <footer className="footer">
+        <span>
+          {t.footer} <a href="https://www.youtube.com/@blueberry.4677">blueberry</a>
+        </span>
+        <a href={GITHUB_URL}>GitHub</a>
+      </footer>
     </>
   );
 }
