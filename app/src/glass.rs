@@ -5,6 +5,7 @@
 //! - Authentic `<lg-button>` / `<lg-navbar>` tones (`Clear`, `Tinted`, `Light`) with LRU GPU texture cache
 //! - Analytic 2D SDF Lucide `24×24` icon rasterizer (`stroke-linecap="round" stroke-linejoin="round"`, zero miter spikes)
 
+use crate::anim;
 use eframe::egui::{
     self, pos2, vec2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Id, Pos2, Rect, Response, Sense, Shape,
     Stroke, TextureHandle, TextureId, TextureOptions, Ui,
@@ -35,6 +36,7 @@ pub enum Tone {
     #[allow(dead_code)]
     Light(f32),
     /// Transparent hit item inside `<lg-navbar>` (zero fill/border at rest, subtle hover veil).
+    #[allow(dead_code)]
     Ghost(u8),
 }
 
@@ -152,6 +154,7 @@ impl Glass {
     }
 
     /// Inactive item inside `<lg-navbar>` (pure transparent over the outer navbar lens).
+    #[allow(dead_code)]
     pub fn ghost_tab(hovered: bool) -> Self {
         Self {
             tone: Tone::Ghost(if hovered { 18 } else { 0 }),
@@ -414,12 +417,14 @@ fn hash_lens_key(backdrop: &Backdrop, rect: Rect, style: Glass, scale_q: u32) ->
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     backdrop.key.hash(&mut h);
-    (backdrop.bounds.min.x.round() as i32).hash(&mut h);
-    (backdrop.bounds.min.y.round() as i32).hash(&mut h);
+    // Optical refraction only depends on `rect` RELATIVE to `backdrop.bounds` (never absolute screen coords),
+    // so scrolling a card vertically keeps a 100% GPU cache hit with 0.00 ms CPU rasterization!
+    let rel_x = (rect.min.x - backdrop.bounds.min.x).round() as i32;
+    let rel_y = (rect.min.y - backdrop.bounds.min.y).round() as i32;
+    rel_x.hash(&mut h);
+    rel_y.hash(&mut h);
     (backdrop.bounds.width().round() as i32).hash(&mut h);
     (backdrop.bounds.height().round() as i32).hash(&mut h);
-    ((rect.min.x * 2.0).round() as i32).hash(&mut h);
-    ((rect.min.y * 2.0).round() as i32).hash(&mut h);
     ((rect.width() * 2.0).round() as i32).hash(&mut h);
     ((rect.height() * 2.0).round() as i32).hash(&mut h);
     ((style.radius.min(512.0) * 2.0).round() as i32).hash(&mut h);
@@ -458,7 +463,7 @@ pub fn paint_surface_on(
     rect: Rect,
     style: Glass,
 ) {
-    if rect.width() < 2.0 || rect.height() < 2.0 {
+    if rect.width() < 2.0 || rect.height() < 2.0 || !painter.clip_rect().intersects(rect) {
         return;
     }
     let max_r = rect.width().min(rect.height()) * 0.5;
@@ -498,11 +503,11 @@ pub fn paint_surface_on(
         return;
     };
 
-    // Render small/medium capsules at up to 2x supersampling for subpixel-smooth edges & chromatic rim;
+    // Render small/medium capsules at up to 1.75x supersampling for subpixel-smooth edges & chromatic rim;
     // cap large panels so rasterization stays sub-millisecond.
     let area = rect.width() * rect.height();
     let scale = if area <= 26_000.0 {
-        ctx.pixels_per_point().clamp(1.25, 2.0)
+        ctx.pixels_per_point().clamp(1.25, 1.75)
     } else if area <= 90_000.0 {
         1.0
     } else {
@@ -517,9 +522,17 @@ pub fn paint_surface_on(
         let mut guard = cache.inner.lock().unwrap();
         if guard.frame != pass {
             guard.frame = pass;
-            if guard.entries.len() > 140 {
-                let cutoff = pass.saturating_sub(4);
+            if guard.entries.len() > 384 {
+                let cutoff = pass.saturating_sub(180);
                 guard.entries.retain(|_, (seen, _)| *seen >= cutoff);
+                if guard.entries.len() > 384 {
+                    let mut ages: Vec<(u64, u64)> = guard.entries.iter().map(|(&k, &(seen, _))| (seen, k)).collect();
+                    ages.sort_unstable_by_key(|&(seen, _)| seen);
+                    let drop_n = guard.entries.len().saturating_sub(280);
+                    for (_, k) in ages.into_iter().take(drop_n) {
+                        guard.entries.remove(&k);
+                    }
+                }
             }
         }
         if let Some((seen, tex)) = guard.entries.get_mut(&key) {
@@ -1005,6 +1018,9 @@ pub fn capsule_button(
     let w = (content_w + pad_x * 2.0).max(min_width).ceil();
     let sense = if interactive { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, height), sense);
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
     let hovered = interactive && resp.hovered();
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1063,6 +1079,9 @@ pub fn paint_badge(
     let pad_x = 11.0;
     let content_w = (if icon.is_some() { icon_sz } else { 0.0 }) + gap + galley.size().x;
     let rect = Rect::from_min_size(top_left, vec2((content_w + pad_x * 2.0).ceil(), height));
+    if !ui.is_rect_visible(rect) {
+        return rect;
+    }
     paint_surface(ui, backdrop, rect, style);
 
     let shadow_col = Color32::from_black_alpha(92);
@@ -1078,4 +1097,138 @@ pub fn paint_badge(
     ui.painter().galley(pos + vec2(0.0, 1.0), sg, shadow_col);
     ui.painter().galley(pos, galley, text_color);
     rect
+}
+
+/// Tab descriptor for [`sliding_navbar`].
+pub struct NavTab<'a> {
+    pub label: &'a str,
+    pub icon: Option<(Icon, Color32)>,
+    pub active_tint: Option<Color32>,
+    pub hover_tip: Option<&'a str>,
+}
+
+/// Authentic `<lg-navbar>` capsule with a single spring-gliding Liquid Glass indicator lens
+/// (`liquidglass.dev` + `motion` `layoutId` + `ola` momentum-preserving retargeting).
+#[allow(clippy::too_many_arguments)]
+pub fn sliding_navbar(
+    ui: &mut Ui,
+    id: Id,
+    backdrop: Option<&Backdrop>,
+    tabs: &[NavTab<'_>],
+    active_idx: usize,
+    height: f32,
+    font_size: f32,
+    instant: bool,
+) -> Option<usize> {
+    if tabs.is_empty() {
+        return None;
+    }
+    let icon_sz = (font_size * 1.05).clamp(12.0, 15.5);
+    let pad_x = (height * 0.36).clamp(10.0, 14.0);
+    let gap = 6.0;
+    let tab_gap = 3.0;
+    let inner_pad = 4.0;
+
+    let mut widths = Vec::with_capacity(tabs.len());
+    for tab in tabs {
+        let tw = ui.painter().layout_no_wrap(tab.label.to_string(), FontId::proportional(font_size), Color32::WHITE).size().x;
+        let iw = if tab.icon.is_some() { icon_sz + gap } else { 0.0 };
+        widths.push((tw + iw + pad_x * 2.0).ceil());
+    }
+    let total_w: f32 = widths.iter().sum::<f32>() + tab_gap * (tabs.len().saturating_sub(1) as f32) + inner_pad * 2.0;
+    let (dock_rect, _) = ui.allocate_exact_size(vec2(total_w, height), Sense::hover());
+    if !ui.is_rect_visible(dock_rect) {
+        return None;
+    }
+    paint_surface(ui, backdrop, dock_rect, Glass::navbar());
+
+    let inner_h = (height - inner_pad * 2.0).max(16.0);
+    let mut tab_rects = Vec::with_capacity(tabs.len());
+    let mut x = dock_rect.left() + inner_pad;
+    for &w in &widths {
+        tab_rects.push(Rect::from_min_size(pos2(x, dock_rect.top() + inner_pad), vec2(w, inner_h)));
+        x += w + tab_gap;
+    }
+
+    let safe_active = active_idx.min(tabs.len() - 1);
+    let mut clicked = None;
+    let mut hovered_tab = None;
+    for (i, (&r, tab)) in tab_rects.iter().zip(tabs.iter()).enumerate() {
+        let mut resp = ui.interact(r, id.with(("tab", i)), Sense::click());
+        if let Some(tip) = tab.hover_tip {
+            resp = resp.on_hover_text(tip);
+        }
+        if resp.hovered() {
+            hovered_tab = Some(i);
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            if i != safe_active {
+                let cr = CornerRadius::same((inner_h * 0.5).round() as u8);
+                ui.painter().rect_filled(r, cr, Color32::from_white_alpha(18));
+            }
+        }
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+
+    // Spring-gliding refractive indicator lens smoothly slides & morphs width between tabs
+    let target_r = tab_rects[safe_active];
+    let glide_r = anim::spring_pill_rect(ui.ctx(), id.with("glide"), target_r, instant);
+    let active_hovered = hovered_tab == Some(safe_active);
+    let indicator_style = match tabs[safe_active].active_tint {
+        Some(tint) => Glass::tinted_button(tint, 0.50, active_hovered),
+        None => Glass::navbar_indicator(active_hovered),
+    };
+    paint_surface(ui, backdrop, glide_r, indicator_style);
+
+    // Crisp labels & Lucide icons on top of the gliding lens
+    let shadow_col = Color32::from_black_alpha(92);
+    for (i, (&r, tab)) in tab_rects.iter().zip(tabs.iter()).enumerate() {
+        let is_act = i == safe_active;
+        let fg = if is_act { Color32::WHITE } else { Color32::from_white_alpha(182) };
+        let g = ui.painter().layout_no_wrap(tab.label.to_string(), FontId::proportional(font_size), fg);
+        let content_w = g.size().x + if tab.icon.is_some() { icon_sz + gap } else { 0.0 };
+        let mut cx = r.center().x - content_w * 0.5;
+        if let Some((ic, col)) = tab.icon {
+            let ic_col = if is_act { Color32::WHITE } else { col };
+            let ir = Rect::from_center_size(pos2(cx + icon_sz * 0.5, r.center().y), vec2(icon_sz, icon_sz));
+            paint_icon(ui.ctx(), ui.painter(), ir.translate(vec2(0.0, 1.0)), ic, shadow_col);
+            paint_icon(ui.ctx(), ui.painter(), ir, ic, ic_col);
+            cx += icon_sz + gap;
+        }
+        let pos = pos2(cx, r.center().y - g.size().y * 0.5);
+        let sg = ui.painter().layout_no_wrap(tab.label.to_string(), FontId::proportional(font_size), shadow_col);
+        ui.painter().galley(pos + vec2(0.0, 1.0), sg, shadow_col);
+        ui.painter().galley(pos, g, fg);
+    }
+
+    clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lens_cache_key_is_invariant_under_scroll_translation() {
+        let bd_base = Backdrop {
+            key: 0x1234_5678,
+            img: Arc::new(image::RgbImage::new(64, 32)),
+            bounds: Rect::from_min_size(pos2(100.0, 200.0), vec2(480.0, 200.0)),
+        };
+        let btn_base = Rect::from_min_size(pos2(450.0, 360.0), vec2(54.0, 30.0));
+        let style = Glass::clear_button(false);
+        let k0 = hash_lens_key(&bd_base, btn_base, style, 150);
+
+        for dy in [-1.0_f32, -37.25, -412.7, -2840.0, 128.5] {
+            let delta = vec2(0.0, dy);
+            let bd_shifted = Backdrop {
+                key: bd_base.key,
+                img: Arc::clone(&bd_base.img),
+                bounds: bd_base.bounds.translate(delta),
+            };
+            let btn_shifted = btn_base.translate(delta);
+            assert_eq!(k0, hash_lens_key(&bd_shifted, btn_shifted, style, 150), "scroll dy={dy} caused cache miss");
+        }
+    }
 }

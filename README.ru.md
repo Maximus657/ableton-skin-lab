@@ -23,18 +23,18 @@
 
 <br>
 
-[English](README.md) · **Русский**
+[English](README.md) · **Русский** · [Сайт](https://maximus657.github.io/ableton-skin-lab/)
 
 <br>
 
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/v14-editor-ru.jpg" alt="Редактор Ableton Skin Lab v1.4.0">
+  <img src="docs/screenshots/v142-editor-ru.jpg" alt="Редактор Ableton Skin Lab v1.4.2">
 </p>
 
 <p align="center">
-  <sub><code>v1.4.0</code> — Живое превью твоего Live, парящий Void-инспектор, 6-цветная палитра по обложкам и анимированная Bayer-пиксельная волна в цветах твоих картинок.</sub>
+  <sub><code>v1.4.2</code> — сверху твой текущий скин, снизу полка «Мои скины / Мастерская» с поиском.</sub>
 </p>
 
 ---

@@ -295,13 +295,15 @@ pub struct Glow {
     tex: TextureHandle,
     blur_tex: TextureHandle,
     refract_img: std::sync::Arc<image::RgbImage>,
-    seq: u64,
+    refract_seq: u64,
+    refract_step: u32,
     now: Vec<[f32; 3]>,
     pub want: Vec<[f32; 3]>,
     phase: f32,
     since_frame: f32,
     last_rect: Rect,
     resize_pause: f32,
+    scroll_pause: f32,
 }
 
 /// Renders the crisp Bayer 4x4 ordered-dithered liquid-light wave, a smooth 80x45 refraction source,
@@ -501,13 +503,15 @@ impl Glow {
             tex,
             blur_tex,
             refract_img: std::sync::Arc::new(refract_rgb),
-            seq: 1,
+            refract_seq: 1,
+            refract_step: 0,
             want: cells.clone(),
             now: cells,
             phase: 0.0,
             since_frame: 0.0,
             last_rect: Rect::NOTHING,
             resize_pause: 0.0,
+            scroll_pause: 0.0,
         }
     }
 
@@ -518,7 +522,7 @@ impl Glow {
 
     /// Smooth RGB source image + sequence counter for exact per-pixel Liquid Glass lens refraction.
     pub fn refract_source(&self) -> (u64, std::sync::Arc<image::RgbImage>) {
-        (self.seq, std::sync::Arc::clone(&self.refract_img))
+        (self.refract_seq, std::sync::Arc::clone(&self.refract_img))
     }
 
     pub fn paint(&mut self, ctx: &egui::Context, painter: &egui::Painter, dt: f32, animate: bool, focused: bool) {
@@ -528,8 +532,18 @@ impl Glow {
             self.resize_pause = 0.14;
         }
         self.last_rect = screen;
+        let step_pause = dt.clamp(0.0, 0.05);
         if self.resize_pause > 0.0 {
-            self.resize_pause = (self.resize_pause - dt.clamp(0.0, 0.05)).max(0.0);
+            self.resize_pause = (self.resize_pause - step_pause).max(0.0);
+        }
+        let scrolling = ctx.input(|i| {
+            i.raw_scroll_delta.length_sq() > 0.01 || i.smooth_scroll_delta.length_sq() > 0.01
+        });
+        if scrolling {
+            // Pause background CPU wave uploads while scrolling so Workshop scrolling stays locked at 60-144 FPS
+            self.scroll_pause = 0.16;
+        } else if self.scroll_pause > 0.0 {
+            self.scroll_pause = (self.scroll_pause - step_pause).max(0.0);
         }
 
         let mut dirty = false;
@@ -548,8 +562,8 @@ impl Glow {
         }
 
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        let resizing = self.resize_pause > 0.0;
-        if animate && !minimized && !resizing {
+        let paused = self.resize_pause > 0.0 || self.scroll_pause > 0.0;
+        if animate && !minimized && !paused {
             let step_dt = dt.clamp(0.0, 0.1);
             self.phase = (self.phase + step_dt * 0.72) % (std::f32::consts::TAU * 60.0);
             self.since_frame += step_dt;
@@ -559,18 +573,21 @@ impl Glow {
                 let (dither, blur, refract_rgb) = glow_images(&self.now, self.phase);
                 self.tex.set(dither, TextureOptions::NEAREST);
                 self.blur_tex.set(blur, TextureOptions::LINEAR);
-                self.refract_img = std::sync::Arc::new(refract_rgb);
-                self.seq = self.seq.wrapping_add(1);
+                self.refract_step = self.refract_step.wrapping_add(1);
+                if dirty || self.refract_step.is_multiple_of(6) {
+                    self.refract_img = std::sync::Arc::new(refract_rgb);
+                    self.refract_seq = self.refract_seq.wrapping_add(1);
+                }
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(if focused { 42 } else { 125 }));
-        } else if resizing && animate {
-            ctx.request_repaint_after(std::time::Duration::from_millis(60));
-        } else if dirty && !resizing {
+        } else if paused && animate {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        } else if dirty && !paused {
             let (dither, blur, refract_rgb) = glow_images(&self.now, self.phase);
             self.tex.set(dither, TextureOptions::NEAREST);
             self.blur_tex.set(blur, TextureOptions::LINEAR);
             self.refract_img = std::sync::Arc::new(refract_rgb);
-            self.seq = self.seq.wrapping_add(1);
+            self.refract_seq = self.refract_seq.wrapping_add(1);
             ctx.request_repaint();
         }
         painter.image(self.tex.id(), screen, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);

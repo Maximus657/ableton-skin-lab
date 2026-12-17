@@ -6,6 +6,7 @@
 #![windows_subsystem = "windows"]
 
 mod ai_api;
+mod anim;
 mod config;
 mod editor;
 mod engine;

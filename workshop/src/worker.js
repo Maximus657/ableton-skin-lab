@@ -293,19 +293,21 @@ async function renderAdminMenu(env) {
     "",
     "Нажми кнопку ниже или введи <code>/find название</code>, чтобы найти и удалить скин.",
   ].join("\n");
-  const reply_markup = {
-    inline_keyboard: [
-      [
-        { text: `📥 Очередь (${c.pending})`, callback_data: "nav:pending" },
-        { text: `🚩 Жалобы (${c.reports})`, callback_data: "nav:reports" },
-      ],
-      [
-        { text: `🎨 Каталог (${c.approved})`, callback_data: "catalog:0" },
-        { text: "📊 Статистика", callback_data: "nav:stats" },
-      ],
-      [{ text: "🔄 Обновить", callback_data: "nav:menu" }],
+  const inline_keyboard = [
+    [
+      { text: `📥 Очередь (${c.pending})`, callback_data: "nav:pending" },
+      { text: `🚩 Жалобы (${c.reports})`, callback_data: "nav:reports" },
     ],
-  };
+    [
+      { text: `🎨 Каталог (${c.approved})`, callback_data: "catalog:0" },
+      { text: "📊 Статистика", callback_data: "nav:stats" },
+    ],
+  ];
+  if (c.pending > 0) {
+    inline_keyboard.push([{ text: `✅ Принять все (${c.pending})`, callback_data: "askapproveall:0" }]);
+  }
+  inline_keyboard.push([{ text: "🔄 Обновить", callback_data: "nav:menu" }]);
+  const reply_markup = { inline_keyboard };
   return { text, reply_markup };
 }
 
@@ -420,10 +422,14 @@ async function renderCatalogPage(env, page) {
 }
 
 async function sendPendingQueue(env, chatId) {
-  const rows = await env.DB.prepare(
-    "SELECT id, name, author, description, tags, preview_key, preview_type, package_size, status FROM skins WHERE status = 'pending' ORDER BY created_at ASC LIMIT 10"
-  ).all();
+  const [rows, totalRow] = await Promise.all([
+    env.DB.prepare(
+      "SELECT id, name, author, description, tags, preview_key, preview_type, package_size, status FROM skins WHERE status = 'pending' ORDER BY created_at ASC LIMIT 10"
+    ).all(),
+    env.DB.prepare("SELECT COUNT(*) AS n FROM skins WHERE status = 'pending'").first(),
+  ]);
   const list = rows.results ?? [];
+  const totalPending = totalRow?.n ?? list.length;
   if (list.length === 0) {
     await tgCall(env, "sendMessage", {
       chat_id: chatId,
@@ -437,6 +443,17 @@ async function sendPendingQueue(env, chatId) {
     const bytes = obj ? new Uint8Array(await obj.arrayBuffer()) : null;
     await sendSkinCard(env, skin, bytes, "🎨 <b>Скин на модерацию</b>", pendingKeyboard(skin.id));
   }
+  await tgCall(env, "sendMessage", {
+    chat_id: chatId,
+    parse_mode: "HTML",
+    text: `📥 Показано <b>${list.length}</b> из <b>${totalPending}</b> на модерации. Можно одобрить всю очередь разом:`,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: `✅ Принять все (${totalPending})`, callback_data: "askapproveall:0" }],
+        [{ text: "◀️ Главное меню", callback_data: "nav:menu" }],
+      ],
+    },
+  });
 }
 
 async function sendOpenReports(env, chatId) {
@@ -552,7 +569,7 @@ async function handleListSkins(request, env) {
   const url = new URL(request.url);
   const q = cleanText(url.searchParams.get("q") ?? "", 80);
   const sortParam = url.searchParams.get("sort");
-  const limit = Math.min(100, Math.max(1, Number.parseInt(url.searchParams.get("limit") ?? "50", 10) || 50));
+  const limit = Math.min(250, Math.max(1, Number.parseInt(url.searchParams.get("limit") ?? "50", 10) || 50));
   const offset = Math.max(0, Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0);
   const orderBy =
     sortParam === "popular"
@@ -595,6 +612,8 @@ async function handleListSkins(request, env) {
     } catch {
       colors = [];
     }
+    const ver = String(r.package_sha256 || "").slice(0, 8);
+    const qv = ver ? `?v=${ver}` : "";
     return {
       id: r.id,
       name: r.name,
@@ -602,8 +621,8 @@ async function handleListSkins(request, env) {
       description: r.description,
       tags: r.tags,
       colors,
-      preview_url: `${origin}/files/preview/${r.id}`,
-      download_url: `${origin}/files/skin/${r.id}.skinlab`,
+      preview_url: `${origin}/files/preview/${r.id}${qv}`,
+      download_url: `${origin}/files/skin/${r.id}.skinlab${qv}`,
       size: r.package_size,
       sha256: r.package_sha256,
       downloads: r.downloads,
@@ -781,6 +800,65 @@ async function verifySkinOwner(env, skinId, ownerToken) {
     return { error: json({ error: "Forbidden" }, 403) };
   }
   return { skin };
+}
+
+async function handleAuthorUpdatePackage(request, env) {
+  const cl = Number.parseInt(request.headers.get("Content-Length") ?? "0", 10);
+  if (cl > MAX_MULTIPART_BYTES) {
+    return json({ error: "File is too large (max 12 MB)" }, 413);
+  }
+  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+  if (!(await checkRateLimit(env, `edit:${ip}`, EDIT_LIMIT_PER_HOUR))) {
+    return json({ error: "Too many edits, try again later" }, 429);
+  }
+  let form;
+  try {
+    form = await request.formData();
+  } catch {
+    return json({ error: "Invalid multipart form" }, 400);
+  }
+  const skinId = cleanText(form.get("skin_id"), 32);
+  const ownerToken = String(form.get("owner_token") ?? "").trim().toLowerCase();
+  const auth = await verifySkinOwner(env, skinId, ownerToken);
+  if (auth.error) return auth.error;
+  const { skin } = auth;
+
+  const pkgFile = form.get("package");
+  const prevFile = form.get("preview");
+  if (!(pkgFile instanceof File) || !(prevFile instanceof File)) {
+    return json({ error: "Missing package or preview" }, 400);
+  }
+  if (pkgFile.size < 22 || pkgFile.size > MAX_PACKAGE_BYTES) {
+    return json({ error: "Package size must be under 12 MB" }, 400);
+  }
+  if (prevFile.size < 32 || prevFile.size > MAX_PREVIEW_BYTES) {
+    return json({ error: "Preview image must be under 2 MB" }, 400);
+  }
+  const [pkgBuf, prevBuf] = await Promise.all([pkgFile.arrayBuffer(), prevFile.arrayBuffer()]);
+  const pkgBytes = new Uint8Array(pkgBuf);
+  const prevBytes = new Uint8Array(prevBuf);
+  if (!isZip(pkgBytes)) return json({ error: "Package must be a valid .skinlab archive" }, 400);
+  const imgInfo = detectImage(prevBytes);
+  if (!imgInfo) return json({ error: "Preview must be a valid JPEG, PNG, or WebP image" }, 400);
+
+  const packageKey = `skins/${skin.id}.skinlab`;
+  const previewKey = `previews/${skin.id}.${imgInfo.ext}`;
+  const packageSha256 = await sha256Hex(pkgBuf);
+  const colors = sanitizeColors(form.get("colors"));
+  const description = form.has("description") ? cleanText(form.get("description"), 300) : skin.description;
+
+  await Promise.all([
+    env.BUCKET.put(packageKey, pkgBuf, { httpMetadata: { contentType: "application/octet-stream" } }),
+    env.BUCKET.put(previewKey, prevBuf, { httpMetadata: { contentType: imgInfo.mime } }),
+  ]);
+
+  await env.DB.prepare(
+    "UPDATE skins SET description = ?, colors_json = ?, preview_key = ?, preview_type = ?, package_key = ?, package_size = ?, package_sha256 = ? WHERE id = ?"
+  )
+    .bind(description, JSON.stringify(colors), previewKey, imgInfo.mime, packageKey, pkgBytes.byteLength, packageSha256, skin.id)
+    .run();
+
+  return json({ ok: true, id: skin.id, sha256: packageSha256, size: pkgBytes.byteLength });
 }
 
 async function handleAuthorEdit(request, env, ctx) {
@@ -1032,6 +1110,41 @@ async function handleTgWebhook(request, env) {
       if (changed) {
         await editNotice("✅ <b>Одобрено и опубликовано</b>", approvedKeyboard(targetId));
       }
+    } else if (action === "askapproveall") {
+      const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM skins WHERE status = 'pending'").first();
+      const n = row?.n ?? 0;
+      if (n === 0) {
+        await answer("Очередь модерации пуста");
+      } else {
+        await answer();
+        await tgCall(env, "sendMessage", {
+          chat_id: chatId,
+          parse_mode: "HTML",
+          text: `⚠️ Одобрить и опубликовать сразу все <b>${n}</b> скинов из очереди модерации?`,
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: `✅ Да, принять все (${n})`, callback_data: "approveall:0" },
+                { text: "Отмена", callback_data: "cancel:0" },
+              ],
+            ],
+          },
+        });
+      }
+    } else if (action === "approveall") {
+      const res = await env.DB.prepare(
+        "UPDATE skins SET status = 'approved', approved_at = ? WHERE status = 'pending'"
+      )
+        .bind(nowSec())
+        .run();
+      const changed = res.meta?.changes ?? 0;
+      await answer(changed > 0 ? `✅ Одобрено: ${changed}` : "Очередь уже пуста");
+      await editNotice(
+        changed > 0
+          ? `✅ <b>Одобрено и опубликовано скинов: ${changed}</b>`
+          : "✅ Очередь модерации уже пуста.",
+        { inline_keyboard: [[{ text: "◀️ Главное меню", callback_data: "nav:menu" }]] }
+      );
     } else if (action === "reject" && targetId) {
       const removed = await deleteSkinEverywhere(env, targetId);
       await answer(removed ? "❌ Отклонено и удалено" : "Уже удалено");
@@ -1089,6 +1202,24 @@ async function handleTgWebhook(request, env) {
       await send(await renderStats(env));
     } else if (text === "/pending") {
       await sendPendingQueue(env, chatId);
+    } else if (text === "/approveall") {
+      const row = await env.DB.prepare("SELECT COUNT(*) AS n FROM skins WHERE status = 'pending'").first();
+      const n = row?.n ?? 0;
+      if (n === 0) {
+        await send({ text: "✅ Очередь модерации пуста." });
+      } else {
+        await send({
+          text: `⚠️ Одобрить и опубликовать сразу все <b>${n}</b> скинов из очереди модерации?`,
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: `✅ Да, принять все (${n})`, callback_data: "approveall:0" },
+                { text: "Отмена", callback_data: "cancel:0" },
+              ],
+            ],
+          },
+        });
+      }
     } else if (text === "/reports") {
       await sendOpenReports(env, chatId);
     } else if (text === "/list") {
@@ -1166,6 +1297,9 @@ export default {
       }
       if (request.method === "POST" && path === "/api/skin/edit") {
         return await handleAuthorEdit(request, env, ctx);
+      }
+      if (request.method === "POST" && path === "/api/skin/update") {
+        return await handleAuthorUpdatePackage(request, env);
       }
       if (request.method === "POST" && path === "/api/skin/delete") {
         return await handleAuthorDelete(request, env, ctx);

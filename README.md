@@ -23,18 +23,18 @@
 
 <br>
 
-**English** · [Русский](README.ru.md)
+**English** · [Русский](README.ru.md) · [Website](https://maximus657.github.io/ableton-skin-lab/)
 
 <br>
 
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/v14-editor-en.jpg" alt="Ableton Skin Lab v1.4.0 Editor">
+  <img src="docs/screenshots/v142-editor-en.jpg" alt="Ableton Skin Lab v1.4.2 Editor">
 </p>
 
 <p align="center">
-  <sub><code>v1.4.0</code> — Live skin preview, floating Swiss Void inspector, cover-matched 6-stop palette, and animated Bayer-dithered backdrop driven by your artwork.</sub>
+  <sub><code>v1.4.2</code> — your active skin on top, a searchable “My skins / Workshop” shelf underneath.</sub>
 </p>
 
 ---

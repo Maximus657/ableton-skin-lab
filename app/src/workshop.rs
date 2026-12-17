@@ -82,7 +82,7 @@ pub fn fetch_list(query: &str, sort: Sort) -> Result<Vec<WorkshopSkin>, String> 
         Sort::Popular => "popular",
         Sort::Liked => "liked",
     };
-    let mut url = format!("{}/api/skins?sort={s}&limit=60", base_url());
+    let mut url = format!("{}/api/skins?sort={s}&limit=250", base_url());
     let q = query.trim();
     if !q.is_empty() {
         url.push_str("&q=");
@@ -96,7 +96,8 @@ pub fn fetch_list(query: &str, sort: Sort) -> Result<Vec<WorkshopSkin>, String> 
 /// Returns preview image bytes for a Workshop skin, caching them in `%APPDATA%\SkinLab\workshop_cache`.
 pub fn fetch_preview(id: &str, url: &str) -> Result<Vec<u8>, String> {
     let safe_id: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(32).collect();
-    let cache = config::workshop_cache_dir().join(format!("{safe_id}.img"));
+    let url_sig = config::fnv(url.as_bytes()) as u32;
+    let cache = config::workshop_cache_dir().join(format!("{safe_id}_{url_sig:08x}.img"));
     if !safe_id.is_empty() {
         if let Ok(bytes) = std::fs::read(&cache) {
             if bytes.len() > 32 {

@@ -3,9 +3,10 @@
 //! saved as they happen; the background engine picks them up and shows them in Live.
 
 use crate::ai_api::{self, AiServer, ApiCommand, ApiPayload, ApiRequest};
+use crate::anim::{self, Spring};
 use crate::config::{self, Colors, Config, Fit, Layer, Skin, Snapshot, APP_NAME, ZONES};
 use crate::engine::scene;
-use crate::glass::{self, Glass, Icon};
+use crate::glass::{self, Glass, Icon, NavTab};
 use crate::lang::{self, t};
 use crate::palette::{self, pal, Fade, Glow, Pal};
 use crate::preview::{self, theme_sig, Preview};
@@ -136,8 +137,16 @@ fn setup_style(ctx: &egui::Context) {
     };
     let has_segoe = load("segoe", "segoeui.ttf");
     let has_sym = load("segoe-symbol", "seguisym.ttf");
-    let has_italic = load("georgia-italic", "georgiai.ttf");
     let has_mono = load("consolas", "consola.ttf");
+    // Jost (OFL): geometric, close to the Futura Ableton itself uses; Segoe stays as fallback for symbols
+    fonts.font_data.insert(
+        "jost".to_string(),
+        Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Jost-Regular.ttf"))),
+    );
+    fonts.font_data.insert(
+        "jost-medium".to_string(),
+        Arc::new(FontData::from_static(include_bytes!("../assets/fonts/Jost-Medium.ttf"))),
+    );
 
     let prop = fonts.families.entry(FontFamily::Proportional).or_default();
     if has_sym {
@@ -146,19 +155,15 @@ fn setup_style(ctx: &egui::Context) {
     if has_segoe {
         prop.insert(0, "segoe".into());
     }
+    prop.insert(0, "jost-medium".into());
 
-    let mut italic_chain = Vec::new();
-    if has_italic {
-        italic_chain.push("georgia-italic".into());
-    }
+    // the "italic" family is used for small secondary captions: regular weight, no serif
+    let mut italic_chain: Vec<String> = vec!["jost".into()];
     if has_segoe {
         italic_chain.push("segoe".into());
     }
     if has_sym {
         italic_chain.push("segoe-symbol".into());
-    }
-    if italic_chain.is_empty() {
-        italic_chain.extend(prop.iter().cloned());
     }
     fonts.families.insert(FontFamily::Name("italic".into()), italic_chain);
 
@@ -266,6 +271,13 @@ enum Act {
 struct Shot {
     path: PathBuf,
     asked: bool,
+    started: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShelfTab {
+    Mine,
+    Workshop,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -413,6 +425,9 @@ struct WorkshopUi {
     catalogue: Vec<WorkshopSkin>,
     /// All tags discovered from the catalogue: `(display_name, count)`
     quick_tags: Vec<(String, usize)>,
+    /// Precomputed sidebar colour & size bucket counts (rebuilt only when catalogue changes)
+    color_counts: [usize; 7],
+    size_counts: [usize; 3],
     selected: Option<String>,
     scroll_top: bool,
     loading: bool,
@@ -458,6 +473,8 @@ impl WorkshopUi {
             items: Vec::new(),
             catalogue: Vec::new(),
             quick_tags: Vec::new(),
+            color_counts: [0; 7],
+            size_counts: [0; 3],
             selected: None,
             scroll_top: false,
             loading: false,
@@ -500,6 +517,19 @@ impl WorkshopUi {
         self.excluded_tags.clear();
         self.tag_search.clear();
     }
+
+    /// Recomputes cached sidebar tags, colour bucket counts, and size bucket counts once per catalogue update.
+    fn rebuild_catalogue_stats(&mut self) {
+        let pool: &[WorkshopSkin] = if !self.catalogue.is_empty() {
+            &self.catalogue
+        } else {
+            &self.items
+        };
+        self.quick_tags = collect_top_tags(pool);
+        self.color_counts = ALL_COLOR_BUCKETS.map(|b| pool.iter().filter(|s| skin_matches_color(s, b)).count());
+        self.size_counts = [SizeBucket::Small, SizeBucket::Medium, SizeBucket::Large]
+            .map(|b| pool.iter().filter(|s| skin_matches_size(s, b)).count());
+    }
 }
 
 struct AiUi {
@@ -509,7 +539,8 @@ struct AiUi {
     tx: Sender<ApiRequest>,
     rx: Receiver<ApiRequest>,
     error: Option<String>,
-    last_activity: Option<(String, Instant)>,
+    /// Ring buffer of recent AI / MCP tool calls (`summary, ok, timestamp`) for the affectui-style trace panel
+    activity_log: Vec<(String, bool, Instant)>,
     copied: Option<(&'static str, Instant)>,
 }
 
@@ -523,7 +554,7 @@ impl AiUi {
             tx,
             rx,
             error: None,
-            last_activity: None,
+            activity_log: Vec::new(),
             copied: None,
         }
     }
@@ -586,6 +617,10 @@ struct Editor {
     brand_icon: TextureHandle,
     ws: WorkshopUi,
     ai: AiUi,
+    shelf_open: bool,
+    shelf_tab: ShelfTab,
+    shelf_query: String,
+    shelf_sort: workshop::Sort,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -704,14 +739,17 @@ fn cover_uv(size: [usize; 2], rect: Rect) -> Rect {
     }
 }
 
-/// Fits `size` completely inside `bounds` preserving aspect ratio (zero cropping).
+/// Fits `size` completely inside `bounds` preserving aspect ratio (zero cropping),
+/// snapped to integer offsets relative to `bounds.min` so Liquid Glass cache keys stay scroll-invariant.
 fn contain_rect(size: [usize; 2], bounds: Rect) -> Rect {
     let tw = size[0].max(1) as f32;
     let th = size[1].max(1) as f32;
     let scale = (bounds.width() / tw).min(bounds.height() / th);
     let w = (tw * scale).round().max(1.0);
     let h = (th * scale).round().max(1.0);
-    Rect::from_center_size(bounds.center(), vec2(w, h))
+    let ox = ((bounds.width() - w) * 0.5).floor();
+    let oy = ((bounds.height() - h) * 0.5).floor();
+    Rect::from_min_size(pos2(bounds.left() + ox, bounds.top() + oy), vec2(w, h))
 }
 
 /// Paints a clean, full-bleed uncropped Workshop skin preview inside `card_rect` on a pure
@@ -739,6 +777,91 @@ fn paint_skin_card_preview(
     };
     paint_rounded_image(ui, fitted, tex, full_uv, inner_r);
     fitted
+}
+
+/// Paints a crisp miniature Ableton Live preview for a local skin using its exact OKLCH theme colours
+/// and attached layer thumbnails mapped into their real Live panel zones (`browser`, `lanes`, `tracks`, `device`).
+fn paint_mini_ableton_skin(
+    ui: &egui::Ui,
+    card_rect: Rect,
+    radius: u8,
+    wanted: &Colors,
+    layers: &[(String, TextureHandle, f32, f32)],
+) {
+    let sp = Pal::of(wanted);
+    let painter = ui.painter();
+    let cr = CornerRadius::same(radius);
+    let base_bg = sp.deep;
+    painter.rect_filled(card_rect, cr, base_bg);
+
+    let w = card_rect.width();
+    let h = card_rect.height();
+    let top_h = (h * 0.10).max(8.0);
+    let dev_h = (h * 0.17).max(14.0);
+    let br_w = (w * 0.18).max(24.0);
+    let tr_w = (w * 0.15).max(22.0);
+    let mid_top = card_rect.top() + top_h;
+    let mid_bot = (card_rect.bottom() - dev_h).max(mid_top + 12.0);
+    let br_r = Rect::from_min_max(pos2(card_rect.left(), mid_top), pos2(card_rect.left() + br_w, mid_bot));
+    let tr_r = Rect::from_min_max(pos2(card_rect.right() - tr_w, mid_top), pos2(card_rect.right(), mid_bot));
+    let ln_r = Rect::from_min_max(pos2(br_r.right(), mid_top), pos2(tr_r.left(), mid_bot));
+    let dv_r = Rect::from_min_max(pos2(card_rect.left(), mid_bot), card_rect.max);
+    let sd_r = Rect::from_min_max(pos2(card_rect.left(), mid_bot - (mid_bot - mid_top) * 0.34), pos2(br_r.right(), mid_bot));
+
+    // Subtle panel shading matching Ableton Live's anatomy
+    painter.rect_filled(
+        Rect::from_min_max(card_rect.min, pos2(card_rect.right(), mid_top)),
+        CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 },
+        sp.top,
+    );
+    painter.rect_filled(br_r, 0.0, sp.side);
+    painter.rect_filled(ln_r, 0.0, sp.row);
+    painter.rect_filled(tr_r, 0.0, sp.side);
+    painter.rect_filled(dv_r, CornerRadius { nw: 0, ne: 0, sw: radius, se: radius }, sp.window);
+
+    // Paint each layer thumbnail directly into its corresponding Ableton panel rect
+    for (zone, tex, opacity, brightness) in layers {
+        let target = match zone.as_str() {
+            "browser" => br_r,
+            "lanes" => ln_r,
+            "tracks" => tr_r,
+            "device" => dv_r,
+            "side" => sd_r,
+            _ => card_rect,
+        };
+        if target.width() < 2.0 || target.height() < 2.0 {
+            continue;
+        }
+        let uv = cover_uv(tex.size(), target);
+        let b = (brightness.clamp(0.18, 1.0) * 255.0).round() as u8;
+        let a = (opacity.clamp(0.10, 1.0) * 255.0).round() as u8;
+        let tint = Color32::from_rgba_unmultiplied(b, b, b, a);
+        let layer_cr = if zone == "window" || !matches!(zone.as_str(), "browser" | "lanes" | "tracks" | "device" | "side") {
+            cr
+        } else if zone == "device" {
+            CornerRadius { nw: 0, ne: 0, sw: radius, se: radius }
+        } else {
+            CornerRadius::ZERO
+        };
+        painter.add(egui::Shape::Rect(
+            egui::epaint::RectShape::filled(target, layer_cr, tint).with_texture(tex.id(), uv),
+        ));
+    }
+
+    // Subtle Ableton Arrangement vertical beat grid (keeps artwork clean without blocky fake clips)
+    let grid_col = Color32::from_white_alpha(12);
+    let cols_n = 8;
+    for i in 1..cols_n {
+        let gx = ln_r.left() + ln_r.width() * (i as f32 / cols_n as f32);
+        painter.line_segment([pos2(gx, ln_r.top()), pos2(gx, ln_r.bottom())], Stroke::new(1.0, grid_col));
+    }
+
+    // Subtle panel divider seams
+    let seam = Color32::from_black_alpha(115);
+    painter.line_segment([pos2(card_rect.left(), mid_top), pos2(card_rect.right(), mid_top)], Stroke::new(1.0, seam));
+    painter.line_segment([pos2(card_rect.left(), mid_bot), pos2(card_rect.right(), mid_bot)], Stroke::new(1.0, seam));
+    painter.line_segment([pos2(br_r.right(), mid_top), pos2(br_r.right(), mid_bot)], Stroke::new(1.0, seam));
+    painter.line_segment([pos2(tr_r.left(), mid_top), pos2(tr_r.left(), mid_bot)], Stroke::new(1.0, seam));
 }
 
 /// Hardware-style pill toggle switch (`label` on left, sleek rounded pill on right).
@@ -1441,7 +1564,7 @@ impl Editor {
             engine_on: false,
             autostart: false,
             problem: None,
-            shot: shot.map(|path| Shot { path, asked: false }),
+            shot: shot.map(|path| Shot { path, asked: false, started: now }),
             frames: 0,
             fade: Fade::new(colors),
             glow: None,
@@ -1457,7 +1580,14 @@ impl Editor {
             brand_icon,
             ws: WorkshopUi::new(),
             ai: AiUi::new(),
+            shelf_open: true,
+            shelf_tab: ShelfTab::Workshop,
+            shelf_query: String::new(),
+            shelf_sort: workshop::Sort::New,
         };
+        if e.cfg.skins.len() > 1 {
+            e.shelf_tab = ShelfTab::Mine;
+        }
         e.saved_sig = theme_sig(&e.skin().colors);
         e.load_frame();
         if let Some(i) = std::env::var("SKINLAB_SHOT_SEL").ok().and_then(|s| s.parse::<usize>().ok()) {
@@ -1478,6 +1608,10 @@ impl Editor {
                     e.open_workshop(&cc.egui_ctx);
                     e.ws.filter_open = false;
                 }
+                Some("editor_workshop_shelf") => {
+                    e.shelf_tab = ShelfTab::Workshop;
+                    e.refresh_workshop(&cc.egui_ctx);
+                }
                 Some("share") => e.open_share(),
                 Some("ai") => {
                     if e.cfg.ai_api.api_key.is_empty() {
@@ -1486,7 +1620,9 @@ impl Editor {
                     e.cfg.ai_api.enabled = true;
                     e.ai.open = true;
                 }
-                _ => {}
+                _ => {
+                    e.refresh_workshop(&cc.egui_ctx);
+                }
             }
         }
         if e.shot.is_none() {
@@ -1494,6 +1630,7 @@ impl Editor {
                 e.sync_ai_server(&cc.egui_ctx);
             }
             e.ask_snapshot();
+            e.refresh_workshop(&cc.egui_ctx);
             if updated {
                 e.toast(format!("{} {}", t("Ableton Skin Lab обновлён до версии", "Ableton Skin Lab is updated to version"), update::VERSION));
             }
@@ -2541,13 +2678,12 @@ impl Editor {
                         Ok(items) => {
                             if self.ws.query.trim().is_empty() {
                                 self.ws.catalogue = items.clone();
-                                self.ws.quick_tags = collect_top_tags(&items);
                                 self.ws.approved_count = Some(items.len() as u64);
                             } else if self.ws.catalogue.is_empty() {
                                 self.ws.catalogue = items.clone();
-                                self.ws.quick_tags = collect_top_tags(&items);
                             }
                             self.ws.items = items;
+                            self.ws.rebuild_catalogue_stats();
                             if self.ws.selected.as_deref().is_none_or(|id| !self.ws.items.iter().any(|s| s.id == id)) {
                                 self.ws.selected = self.ws.items.first().map(|s| s.id.clone());
                             }
@@ -2617,10 +2753,8 @@ impl Editor {
                             item.description = description;
                             item.tags = tags;
                         }
-                        if !self.ws.catalogue.is_empty() {
-                            self.ws.quick_tags = collect_top_tags(&self.ws.catalogue);
-                        } else if self.ws.query.trim().is_empty() {
-                            self.ws.quick_tags = collect_top_tags(&self.ws.items);
+                        if !self.ws.catalogue.is_empty() || self.ws.query.trim().is_empty() {
+                            self.ws.rebuild_catalogue_stats();
                         }
                         self.ws.edit = None;
                         self.toast(t("Изменения сохранены", "Changes saved"));
@@ -2639,10 +2773,8 @@ impl Editor {
                         self.cfg.owned_skins.remove(&id);
                         self.cfg.favorites.retain(|x| x != &id);
                         self.ws.previews.remove(&id);
-                        if !self.ws.catalogue.is_empty() {
-                            self.ws.quick_tags = collect_top_tags(&self.ws.catalogue);
-                        } else if self.ws.query.trim().is_empty() {
-                            self.ws.quick_tags = collect_top_tags(&self.ws.items);
+                        if !self.ws.catalogue.is_empty() || self.ws.query.trim().is_empty() {
+                            self.ws.rebuild_catalogue_stats();
                         }
                         if self.ws.query.trim().is_empty() {
                             self.ws.approved_count = Some(self.ws.items.len() as u64);
@@ -2733,7 +2865,7 @@ impl Editor {
         let bounds = ctx.screen_rect();
         self.glow.as_ref().map(|g| {
             let (seq, img) = g.refract_source();
-            glass::Backdrop { key: seq / 2, img, bounds }
+            glass::Backdrop { key: seq, img, bounds }
         })
     }
 
@@ -2809,87 +2941,74 @@ impl Editor {
                         }
                     }
                     ui.add_space(8.0);
-                    // `<lg-navbar>` capsule switcher: Editor | Workshop
+                    // Spring-gliding `<lg-navbar>` capsule switcher: Editor | Workshop
                     let ed_text = t("Редактор", "Editor");
                     let ws_active = self.ws.open;
                     let ws_label = match self.ws.approved_count {
                         Some(n) if n > 0 && !ws_active => format!("{} · {n}", t("Мастерская", "Workshop")),
                         _ => t("Мастерская", "Workshop").to_string(),
                     };
-                    let ed_w = (ui.painter().layout_no_wrap(ed_text.to_string(), FontId::proportional(13.0), Color32::WHITE).size().x + 26.0).ceil();
-                    let ws_w = (ui.painter().layout_no_wrap(ws_label.clone(), FontId::proportional(13.0), Color32::WHITE).size().x + 26.0).ceil();
-                    let dock_w = ed_w + ws_w + 10.0;
-                    let (dock_rect, _) = ui.allocate_exact_size(vec2(dock_w, 34.0), Sense::hover());
-                    glass::paint_surface(ui, bd.as_ref(), dock_rect, Glass::navbar());
-                    let mut du = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(dock_rect.shrink2(vec2(3.0, 3.0)))
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    du.spacing_mut().item_spacing.x = 4.0;
-                    let ed_active = !self.ws.open;
-                    if glass::capsule_button(
-                        &mut du,
-                        if ed_active { bd.as_ref() } else { None },
-                        None,
-                        ed_text,
+                    let top_tabs = [
+                        NavTab { label: ed_text, icon: None, active_tint: None, hover_tip: None },
+                        NavTab {
+                            label: &ws_label,
+                            icon: None,
+                            active_tint: None,
+                            hover_tip: Some(t("Скачать чужие скины или поделиться своим", "Browse community skins or share yours")),
+                        },
+                    ];
+                    if let Some(clicked_tab) = glass::sliding_navbar(
+                        ui,
+                        Id::new("top_nav_dock"),
+                        bd.as_ref(),
+                        &top_tabs,
+                        usize::from(ws_active),
+                        34.0,
                         13.0,
-                        if ed_active { Color32::WHITE } else { Color32::from_white_alpha(180) },
-                        28.0,
-                        ed_w,
-                        true,
-                        |h| if ed_active { Glass::navbar_indicator(h) } else { Glass::ghost_tab(h) },
-                    )
-                    .clicked()
-                    {
-                        self.ws.open = false;
-                        self.ws.filter_open = false;
-                    }
-                    if glass::capsule_button(
-                        &mut du,
-                        if ws_active { bd.as_ref() } else { None },
-                        None,
-                        &ws_label,
-                        13.0,
-                        if ws_active { Color32::WHITE } else { Color32::from_white_alpha(180) },
-                        28.0,
-                        ws_w,
-                        true,
-                        |h| if ws_active { Glass::navbar_indicator(h) } else { Glass::ghost_tab(h) },
-                    )
-                    .on_hover_text(t("Скачать чужие скины или поделиться своим", "Browse community skins or share yours"))
-                    .clicked()
-                    {
-                        self.open_workshop(ctx);
+                        self.shot.is_some(),
+                    ) {
+                        if clicked_tab == 0 {
+                            self.ws.open = false;
+                            self.ws.filter_open = false;
+                        } else {
+                            self.open_workshop(ctx);
+                        }
                     }
 
                     if !self.ws.open {
                         ui.add_space(4.0);
-                        let mut active = self.cfg.active;
-                        ui.scope(|ui| {
-                            let st = ui.style_mut();
-                            st.spacing.interact_size.y = 30.0;
-                            for w in [
-                                &mut st.visuals.widgets.inactive,
-                                &mut st.visuals.widgets.hovered,
-                                &mut st.visuals.widgets.active,
-                                &mut st.visuals.widgets.open,
-                            ] {
-                                w.corner_radius = CornerRadius::same(15);
-                            }
-                            egui::ComboBox::from_id_salt("skin")
-                                .selected_text(RichText::new(self.skin().name.as_str()).size(13.0).strong().color(p.title))
-                                .width(168.0)
-                                .show_ui(ui, |ui| {
-                                    for (i, s) in self.cfg.skins.iter().enumerate() {
-                                        ui.selectable_value(&mut active, i, s.name.as_str());
-                                    }
-                                });
-                        });
-                        if active != self.cfg.active {
-                            self.cfg.active = active;
-                            self.sel = None;
-                            self.drag = None;
+                        // Sleek active-skin pill in top bar (skin switching now lives in the visual bottom shelf)
+                        let active_name = self.skin().name.clone();
+                        let display_name = if active_name.chars().count() > 26 {
+                            let cut: String = active_name.chars().take(25).collect();
+                            format!("{cut}…")
+                        } else {
+                            active_name.clone()
+                        };
+                        if glass::capsule_button(
+                            ui,
+                            bd.as_ref(),
+                            None,
+                            &display_name,
+                            12.5,
+                            Color32::WHITE,
+                            30.0,
+                            0.0,
+                            true,
+                            |h| {
+                                let mut g = Glass::navbar();
+                                if h {
+                                    g.specular = 0.72;
+                                    g.tone = glass::Tone::Indicator(0.10);
+                                }
+                                g
+                            },
+                        )
+                        .on_hover_text(t("Переименовать текущий скин", "Rename active skin"))
+                        .clicked()
+                        {
+                            self.dialog = Some(Dialog::Rename(active_name));
+                            self.focus_dialog = true;
                         }
                         if glass::capsule_button(
                             ui,
@@ -3526,7 +3645,7 @@ impl Editor {
             .frame(
                 egui::Frame::new()
                     .fill(Color32::TRANSPARENT)
-                    .inner_margin(Margin { left: 22, right: 16, top: 18, bottom: 14 }),
+                    .inner_margin(Margin { left: 20, right: 14, top: 10, bottom: 12 }),
             )
             .show(ctx, |ui| {
                 let full = ui.available_rect_before_wrap();
@@ -3535,23 +3654,48 @@ impl Editor {
                     return;
                 }
                 let Some(fs) = self.frame.as_ref().map(|f| f.snap.size) else { return };
-                let footer_h = 74.0;
-                let area = Rect::from_min_max(full.min, pos2(full.max.x, (full.max.y - footer_h).max(full.min.y + 120.0)));
+                let strip_h = 34.0;
+                let shelf_gap = 8.0;
+                let shelf_t = anim::spring_f32(
+                    ctx,
+                    Id::new("editor_shelf_spring"),
+                    if self.shelf_open { 1.0 } else { 0.0 },
+                    Spring::SMOOTH,
+                    self.shot.is_some(),
+                )
+                .clamp(0.0, 1.0);
+                let expanded_max_h = (full.height() * 0.54).clamp(190.0, (full.height() - strip_h - shelf_gap - 235.0).max(190.0));
+                let collapsed_max_h = (full.height() - strip_h - shelf_gap - 38.0).max(180.0);
+                let max_preview_h = collapsed_max_h + (expanded_max_h - collapsed_max_h) * shelf_t;
+                let preview_area = Rect::from_min_max(full.min, pos2(full.max.x, (full.min.y + max_preview_h).min(full.max.y)));
                 let aspect = fs[0] as f32 / fs[1].max(1) as f32;
-                let mut size = area.size();
+                let mut size = preview_area.size();
                 if size.x / size.y > aspect {
                     size.x = size.y * aspect;
                 } else {
                     size.y = size.x / aspect;
                 }
-                // Center cleanly inside the Void stage
-                let top_y = area.min.y + ((area.height() - size.y) * 0.44).max(0.0);
-                let img = Rect::from_min_size(pos2(area.center().x - size.x / 2.0, top_y), size);
+                // Top zone: active skin Live preview anchored cleanly near the top (zero wasted vertical gap!)
+                let top_y = preview_area.min.y + ((preview_area.height() - size.y) * 0.30).max(0.0);
+                let img = Rect::from_min_size(pos2(preview_area.center().x - size.x * 0.5, top_y), size);
                 self.render_preview(ctx, size.x * ctx.pixels_per_point());
                 self.stage_ui(ui, img, fs);
-                let footer = Rect::from_min_max(pos2(img.left(), img.max.y + 14.0), pos2(img.right(), full.max.y));
-                let mut f = ui.new_child(UiBuilder::new().max_rect(footer).layout(Layout::top_down(Align::Min)));
+
+                // Slim inline utility bar directly underneath the active preview
+                let strip_top = img.max.y + 8.0;
+                let strip_rect = Rect::from_min_max(
+                    pos2(full.left(), strip_top),
+                    pos2(full.right(), (strip_top + strip_h).min(full.max.y)),
+                );
+                let mut f = ui.new_child(UiBuilder::new().max_rect(strip_rect).layout(Layout::left_to_right(Align::Center)));
                 self.footer(&mut f);
+
+                // Bottom zone: visual scrollable & searchable Skin + Workshop Shelf
+                let shelf_top = strip_rect.max.y + shelf_gap;
+                if full.max.y - shelf_top >= 32.0 {
+                    let shelf_rect = Rect::from_min_max(pos2(full.left(), shelf_top), full.max);
+                    self.editor_skin_shelf(ctx, ui, shelf_rect);
+                }
             });
     }
 
@@ -3686,149 +3830,879 @@ impl Editor {
     fn footer(&mut self, ui: &mut egui::Ui) {
         let en = lang::english();
         let status = match &self.frame {
-            Some(f) if f.stand_in => t(
-                "Live ещё не открывался при Ableton Skin Lab — превью на примере окна Live. Открой Live, и здесь будет твоё окно.",
-                "Ableton Skin Lab has not seen Live yet — the preview uses a sample Live window. Open Live and your own window shows here.",
-            )
-            .to_string(),
+            Some(f) if f.stand_in => t("Превью на примере окна Live", "Sample Live window preview").to_string(),
             Some(f) => match f.taken.and_then(|at| at.elapsed().ok()).map(|a| a.as_secs()) {
-                Some(s) if s < 90 => t("Превью по свежему снимку твоего Live", "Preview from a fresh snapshot of your Live").into(),
-                Some(s) if s < 90 * 60 && en => format!("Preview from a snapshot of your Live, {} min ago", s / 60),
-                Some(s) if s < 90 * 60 => format!("Превью по снимку твоего Live {} мин назад", s / 60),
-                Some(s) if en => format!("Preview from a snapshot of your Live, {} h ago", s / 3600),
-                Some(s) => format!("Превью по снимку твоего Live {} ч назад", s / 3600),
-                None => t("Превью по снимку твоего Live", "Preview from a snapshot of your Live").into(),
+                Some(s) if s < 90 => t("Свежий снимок Live", "Fresh Live snapshot").into(),
+                Some(s) if s < 90 * 60 && en => format!("Live snapshot · {}m ago", s / 60),
+                Some(s) if s < 90 * 60 => format!("Снимок Live · {} мин назад", s / 60),
+                Some(s) if en => format!("Live snapshot · {}h ago", s / 3600),
+                Some(s) => format!("Снимок Live · {} ч назад", s / 3600),
+                None => t("Снимок Live", "Live snapshot").into(),
             },
             None => String::new(),
         };
         let p = pal();
         let bd = self.screen_backdrop(ui.ctx());
         let dim = p.weak;
-        let mut open_ws = false;
         let mut open_share = false;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(status).size(12.5).color(dim));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let ws_cta = match self.ws.approved_count {
-                    Some(n) if n > 0 => format!("{} ({n})", t("Мастерская", "Workshop")),
-                    _ => t("Мастерская", "Workshop").to_string(),
-                };
-                let acc = jewel_accent(p.accent);
-                if glass::capsule_button(
-                    ui,
-                    bd.as_ref(),
-                    Some((Icon::Sparkle, Color32::WHITE)),
-                    &ws_cta,
-                    12.5,
-                    Color32::WHITE,
-                    30.0,
-                    0.0,
-                    true,
-                    |h| Glass::tinted_button(acc, 0.48, h),
-                )
-                .on_hover_text(t("Готовые скины от других пользователей", "Browse and install community skins"))
-                .clicked()
-                {
-                    open_ws = true;
-                }
-                if glass::capsule_button(
-                    ui,
-                    bd.as_ref(),
-                    Some((Icon::Upload, Color32::WHITE)),
-                    t("Поделиться", "Share"),
-                    12.5,
-                    Color32::WHITE,
-                    30.0,
-                    0.0,
-                    true,
-                    Glass::clear_button,
-                )
-                .on_hover_text(t("Опубликовать текущий скин в Мастерскую", "Publish your current skin to the Workshop"))
-                .clicked()
-                {
-                    open_share = true;
-                }
-                let ai_on = self.ai.server.is_some() || (self.shot.is_some() && self.cfg.ai_api.enabled);
-                let ai_resp = glass::capsule_button(
-                    ui,
-                    bd.as_ref(),
-                    None,
-                    if ai_on { "   AI API" } else { "AI API" },
-                    12.5,
-                    Color32::WHITE,
-                    30.0,
-                    0.0,
-                    true,
-                    Glass::clear_button,
-                )
-                .on_hover_text(t(
-                    "Сгенерировать локальный API-ключ для нейросети (REST API + MCP)",
-                    "Generate a local API key for AI agents (REST API + MCP)",
-                ));
-                if ai_on {
-                    let dot_center = pos2(ai_resp.rect.left() + 14.5, ai_resp.rect.center().y);
-                    ui.painter().circle_filled(dot_center, 3.3, Color32::from_rgb(52, 199, 89));
-                }
-                if ai_resp.clicked() {
-                    self.open_ai_modal();
-                }
-            });
-        });
-        if open_ws {
-            self.open_workshop(ui.ctx());
-        }
-        if open_share {
-            self.open_share();
-        }
-        ui.label(
-            RichText::new(t(
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(RichText::new(status).size(11.5).color(dim))
+            .on_hover_text(t(
                 "Щелчок — выбрать картинку · тяни — двигать · уголки — размер · колёсико — крупнее/мельче · \
                  двойной щелчок по пустой панели — добавить · файлы можно бросать прямо сюда",
                 "Click to select a picture · drag to move · corners to resize · wheel to scale · \
                  double-click an empty panel to add · drop files right here",
-            ))
-            .small()
-            .color(dim),
-        );
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.label(RichText::new(format!("{APP_NAME} {} · {}", update::VERSION, t("сделал музыкант", "made by musician"))).small().color(dim));
-            ui.hyperlink_to(RichText::new("blueberry").small(), AUTHOR_URL).on_hover_text(AUTHOR_URL);
-            ui.label(RichText::new("·").small().color(dim));
-            if self.update == Upd::Checking(true) {
-                ui.spinner();
-                ui.label(RichText::new(t("Проверяю обновления…", "Checking for updates…")).small().color(dim));
-            } else if matches!(self.update, Upd::Downloading | Upd::Restarting) {
-                ui.spinner();
-                let label = if self.update == Upd::Downloading {
-                    t("Скачиваю обновление…", "Downloading update…")
-                } else {
-                    t("Перезапускаю…", "Restarting…")
-                };
-                ui.label(RichText::new(label).small().color(pal().accent2));
-            } else if ui.link(RichText::new(t("Проверить обновления", "Check for updates")).small()).clicked() {
-                self.check_update(true, &ui.ctx().clone());
+            ));
+        ui.label(RichText::new("·").size(11.5).color(Color32::from_white_alpha(60)));
+        ui.label(RichText::new(format!("v{}", update::VERSION)).size(11.5).color(dim));
+        ui.hyperlink_to(RichText::new("blueberry").size(11.5), AUTHOR_URL).on_hover_text(AUTHOR_URL);
+        ui.label(RichText::new("·").size(11.5).color(Color32::from_white_alpha(60)));
+        if self.update == Upd::Checking(true) {
+            ui.spinner();
+            ui.label(RichText::new(t("Обновления…", "Checking…")).size(11.5).color(dim));
+        } else if matches!(self.update, Upd::Downloading | Upd::Restarting) {
+            ui.spinner();
+            let label = if self.update == Upd::Downloading {
+                t("Скачиваю…", "Downloading…")
+            } else {
+                t("Перезапуск…", "Restarting…")
+            };
+            ui.label(RichText::new(label).size(11.5).color(pal().accent2));
+        } else if ui.link(RichText::new(t("Обновления", "Updates")).size(11.5)).clicked() {
+            self.check_update(true, &ui.ctx().clone());
+        }
+        let prev_auto = self.cfg.auto_update;
+        ui.checkbox(&mut self.cfg.auto_update, RichText::new(t("Авто", "Auto")).size(11.5).color(dim))
+            .on_hover_text(t(
+                "Автоматически скачивать и устанавливать новые версии Ableton Skin Lab",
+                "Automatically download and install new versions of Ableton Skin Lab",
+            ));
+        if self.cfg.auto_update && !prev_auto {
+            self.auto_update_attempted = false;
+            self.update_error = None;
+            if self.release.is_none() && !update::in_build_dir() {
+                self.check_update(false, &ui.ctx().clone());
             }
-            ui.label(RichText::new("·").small().color(dim));
-            let prev_auto = self.cfg.auto_update;
-            ui.checkbox(&mut self.cfg.auto_update, RichText::new(t("Автообновление", "Auto-update")).small().color(dim))
-                .on_hover_text(t(
-                    "Автоматически скачивать и устанавливать новые версии Ableton Skin Lab",
-                    "Automatically download and install new versions of Ableton Skin Lab",
-                ));
-            if self.cfg.auto_update && !prev_auto {
-                self.auto_update_attempted = false;
-                self.update_error = None;
-                if self.release.is_none() && !update::in_build_dir() {
-                    self.check_update(false, &ui.ctx().clone());
-                }
-            }
-        });
+        }
         if let Some((msg, at)) = &self.toast {
             if at.elapsed() < Duration::from_secs(6) {
-                ui.label(RichText::new(msg.as_str()).color(pal().accent2));
+                ui.label(RichText::new("·").size(11.5).color(Color32::from_white_alpha(60)));
+                ui.label(RichText::new(msg.as_str()).size(11.5).color(pal().accent2));
             }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 7.0;
+            if glass::capsule_button(
+                ui,
+                bd.as_ref(),
+                Some((Icon::Upload, Color32::WHITE)),
+                t("Поделиться", "Share"),
+                12.0,
+                Color32::WHITE,
+                28.0,
+                0.0,
+                true,
+                Glass::clear_button,
+            )
+            .on_hover_text(t("Опубликовать текущий скин в Мастерскую", "Publish your current skin to the Workshop"))
+            .clicked()
+            {
+                open_share = true;
+            }
+            let ai_on = self.ai.server.is_some() || (self.shot.is_some() && self.cfg.ai_api.enabled);
+            let ai_resp = glass::capsule_button(
+                ui,
+                bd.as_ref(),
+                None,
+                if ai_on { "   AI API" } else { "AI API" },
+                12.0,
+                Color32::WHITE,
+                28.0,
+                0.0,
+                true,
+                Glass::clear_button,
+            )
+            .on_hover_text(t(
+                "Сгенерировать локальный API-ключ для нейросети (REST API + MCP)",
+                "Generate a local API key for AI agents (REST API + MCP)",
+            ));
+            if ai_on {
+                let dot_center = pos2(ai_resp.rect.left() + 13.5, ai_resp.rect.center().y);
+                ui.painter().circle_filled(dot_center, 3.2, Color32::from_rgb(52, 199, 89));
+            }
+            if ai_resp.clicked() {
+                self.open_ai_modal();
+            }
+        });
+        if open_share {
+            self.open_share();
+        }
+    }
+
+    /// Bottom frosted Liquid Glass shelf under the live preview: instant visual switching across
+    /// all local skins (`My skins`) AND searchable 1-click browsing of the live `Workshop`!
+    fn editor_skin_shelf(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, shelf_rect: Rect) {
+        let p = pal();
+        let bd = self.screen_backdrop(ctx);
+        let blur_tex = self.screen_blur_tex(ctx);
+        let tag_acc = jewel_accent(p.accent);
+
+        glass::paint_frosted_panel(ui.painter(), blur_tex, shelf_rect, 15, 162, 118);
+
+        let inner = shelf_rect.shrink2(vec2(14.0, if self.shelf_open { 10.0 } else { 4.0 }));
+        let mut su = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::LEFT)));
+        su.spacing_mut().item_spacing.y = 10.0;
+
+        let local_n = self.cfg.skins.len();
+        let ws_pool_len = if !self.ws.catalogue.is_empty() {
+            self.ws.catalogue.len()
+        } else {
+            self.ws.approved_count.unwrap_or(self.ws.items.len() as u64) as usize
+        };
+
+        let mut open_full_ws = false;
+        let mut do_new_skin = false;
+        let mut do_refresh_ws = false;
+
+        // 1. Shelf Header: `[ My skins · N | Workshop · M ]` + `[ 🔍 Search ]` + Sort/Actions + Collapse
+        su.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            let mine_lbl = format!("{} · {local_n}", t("Мои скины", "My skins"));
+            let ws_lbl = if ws_pool_len > 0 {
+                format!("{} · {ws_pool_len}", t("Мастерская", "Workshop"))
+            } else {
+                t("Мастерская", "Workshop").to_string()
+            };
+            let shelf_tabs = [
+                NavTab { label: &mine_lbl, icon: None, active_tint: None, hover_tip: None },
+                NavTab { label: &ws_lbl, icon: None, active_tint: None, hover_tip: None },
+            ];
+            let active_shelf_idx = usize::from(self.shelf_tab == ShelfTab::Workshop);
+            if let Some(clicked_i) = glass::sliding_navbar(
+                ui,
+                Id::new("editor_shelf_tabs"),
+                bd.as_ref(),
+                &shelf_tabs,
+                active_shelf_idx,
+                32.0,
+                12.5,
+                self.shot.is_some(),
+            ) {
+                self.shelf_open = true;
+                if clicked_i == 0 {
+                    self.shelf_tab = ShelfTab::Mine;
+                } else {
+                    self.shelf_tab = ShelfTab::Workshop;
+                    if !self.ws.loaded_once && !self.ws.loading {
+                        do_refresh_ws = true;
+                    }
+                }
+            }
+
+            if self.shelf_open {
+                // Instant Search box right inside the shelf header
+                let search_w = (inner.width() * 0.24).clamp(170.0, 290.0);
+                let (sr, _) = ui.allocate_exact_size(vec2(search_w, 30.0), Sense::hover());
+                ui.painter().rect_filled(sr, 15.0, Color32::from_rgba_unmultiplied(6, 6, 11, 165));
+                ui.painter().rect_stroke(sr, 15.0, Stroke::new(1.0, Color32::from_white_alpha(34)), StrokeKind::Inside);
+                let ir = Rect::from_center_size(pos2(sr.left() + 14.0, sr.center().y), vec2(12.5, 12.5));
+                glass::paint_icon(ui.ctx(), ui.painter(), ir, Icon::Search, Color32::from_white_alpha(160));
+                let inner_s = Rect::from_min_max(pos2(sr.left() + 27.0, sr.top() + 3.0), pos2(sr.right() - 8.0, sr.bottom() - 3.0));
+                let mut s_ui = ui.new_child(UiBuilder::new().max_rect(inner_s).layout(Layout::left_to_right(Align::Center)));
+                let clear_w = if self.shelf_query.is_empty() { 0.0 } else { 18.0 };
+                s_ui.add(
+                    egui::TextEdit::singleline(&mut self.shelf_query)
+                        .frame(false)
+                        .font(FontId::proportional(12.5))
+                        .hint_text(t("Поиск скинов…", "Search skins…"))
+                        .desired_width((inner_s.width() - clear_w).max(50.0)),
+                );
+                if !self.shelf_query.is_empty() {
+                    let (cr, cresp) = s_ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+                    if cresp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    glass::paint_icon(
+                        s_ui.ctx(),
+                        s_ui.painter(),
+                        cr.shrink(2.5),
+                        Icon::Close,
+                        if cresp.hovered() { Color32::WHITE } else { p.weak },
+                    );
+                    if cresp.clicked() {
+                        self.shelf_query.clear();
+                    }
+                }
+
+                // Compact spring-gliding sort pills in Workshop tab
+                if self.shelf_tab == ShelfTab::Workshop {
+                    let sort_tabs = [
+                        NavTab { label: t("Новые", "Newest"), icon: None, active_tint: None, hover_tip: None },
+                        NavTab { label: t("Популярные", "Popular"), icon: None, active_tint: None, hover_tip: None },
+                        NavTab {
+                            label: t("Топ", "Top"),
+                            icon: Some((Icon::Heart { filled: true }, HEART_COLOR)),
+                            active_tint: Some(HEART_COLOR),
+                            hover_tip: None,
+                        },
+                    ];
+                    let active_sort_i = match self.shelf_sort {
+                        workshop::Sort::New => 0,
+                        workshop::Sort::Popular => 1,
+                        workshop::Sort::Liked => 2,
+                    };
+                    if let Some(si) = glass::sliding_navbar(
+                        ui,
+                        Id::new("editor_shelf_sort"),
+                        bd.as_ref(),
+                        &sort_tabs,
+                        active_sort_i,
+                        30.0,
+                        11.5,
+                        self.shot.is_some(),
+                    ) {
+                        self.shelf_sort = match si {
+                            0 => workshop::Sort::New,
+                            1 => workshop::Sort::Popular,
+                            _ => workshop::Sort::Liked,
+                        };
+                    }
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let chev = if self.shelf_open { Icon::ChevronDown } else { Icon::ChevronRight };
+                if glass::capsule_button(
+                    ui,
+                    bd.as_ref(),
+                    Some((chev, Color32::from_white_alpha(220))),
+                    "",
+                    12.0,
+                    Color32::WHITE,
+                    28.0,
+                    28.0,
+                    true,
+                    Glass::clear_button,
+                )
+                .on_hover_text(if self.shelf_open {
+                    t("Свернуть панель скинов (развернуть превью)", "Collapse skins shelf (expand preview)")
+                } else {
+                    t("Развернуть панель скинов", "Expand skins shelf")
+                })
+                .clicked()
+                {
+                    self.shelf_open = !self.shelf_open;
+                }
+
+                if self.shelf_tab == ShelfTab::Workshop {
+                    if glass::capsule_button(
+                        ui,
+                        bd.as_ref(),
+                        Some((Icon::Sliders, Color32::WHITE)),
+                        t("Все фильтры", "All filters"),
+                        12.0,
+                        Color32::WHITE,
+                        28.0,
+                        0.0,
+                        true,
+                        |h| Glass::tinted_button(tag_acc, 0.44, h),
+                    )
+                    .on_hover_text(t("Открыть полную Мастерскую с фильтрами", "Open full Workshop with filters"))
+                    .clicked()
+                    {
+                        open_full_ws = true;
+                    }
+                } else if self.shelf_open {
+                    if glass::capsule_button(
+                        ui,
+                        bd.as_ref(),
+                        Some((Icon::Plus, Color32::WHITE)),
+                        t("Новый скин", "New skin"),
+                        12.0,
+                        Color32::WHITE,
+                        28.0,
+                        0.0,
+                        true,
+                        |h| Glass::tinted_button(tag_acc, 0.44, h),
+                    )
+                    .clicked()
+                    {
+                        do_new_skin = true;
+                    }
+                }
+            });
+        });
+
+        if open_full_ws {
+            self.open_workshop(ctx);
+            return;
+        }
+        if do_new_skin {
+            self.dialog = Some(Dialog::New(String::new()));
+            self.focus_dialog = true;
+        }
+        if do_refresh_ws {
+            self.refresh_workshop(ctx);
+        }
+        if !self.shelf_open {
+            return;
+        }
+
+        // 2. Scrollable 144 FPS Viewport-Culled Skin Cards Grid
+        let needle = self.shelf_query.trim().to_lowercase();
+        let mut fetch_previews: Vec<(String, String)> = Vec::new();
+        let mut switch_local: Option<usize> = None;
+        let mut rename_local: Option<usize> = None;
+        let mut delete_local: Option<usize> = None;
+        let mut install_ws: Option<WorkshopSkin> = None;
+        let mut zoom_ws: Option<WorkshopSkin> = None;
+        let mut like_ws: Option<String> = None;
+
+        let ws_pool_len_now = if !self.ws.catalogue.is_empty() {
+            self.ws.catalogue.len()
+        } else {
+            self.ws.items.len()
+        };
+        let use_catalogue = !self.ws.catalogue.is_empty();
+
+        egui::ScrollArea::vertical()
+            .id_salt("editor_skin_shelf_scroll")
+            .auto_shrink([false, false])
+            .show(&mut su, |ui| {
+                let avail_w = (ui.available_width() - 4.0).max(240.0);
+                let gap = 10.0;
+                let cols = ((avail_w + gap) / 280.0).floor().clamp(2.0, 5.0) as usize;
+                let card_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).floor().max(180.0);
+                let card_h = (card_w / 2.38).round().clamp(96.0, 154.0);
+                let view_clip = ui.clip_rect();
+                let draw_clip = view_clip.expand(36.0);
+                let prefetch_clip = view_clip.expand(420.0);
+
+                match self.shelf_tab {
+                    ShelfTab::Mine => {
+                        let matching: Vec<usize> = self
+                            .cfg
+                            .skins
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| needle.is_empty() || s.name.to_lowercase().contains(&needle))
+                            .map(|(i, _)| i)
+                            .collect();
+
+                        if matching.is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(44.0);
+                                ui.label(RichText::new(t("По запросу ничего не найдено", "No local skins match your search")).color(p.weak));
+                            });
+                            return;
+                        }
+
+                        // Map lowercase skin names to matching Workshop (id, preview_url) for hi-res thumbnails
+                        let ws_name_map: HashMap<String, (String, String)> = {
+                            let pool = if use_catalogue { &self.ws.catalogue } else { &self.ws.items };
+                            pool.iter()
+                                .map(|w| (w.name.to_lowercase(), (w.id.clone(), w.preview_url.clone())))
+                                .collect()
+                        };
+
+                        let rows = matching.len().div_ceil(cols);
+                        let can_delete = self.cfg.skins.len() > 1;
+
+                        for r_idx in 0..rows {
+                            let row_rect = Rect::from_min_size(ui.cursor().min, vec2(avail_w, card_h));
+                            if !row_rect.intersects(draw_clip) {
+                                if row_rect.intersects(prefetch_clip) {
+                                    for c_idx in 0..cols {
+                                        if let Some(&skin_i) = matching.get(r_idx * cols + c_idx) {
+                                            let key_name = self.cfg.skins[skin_i].name.to_lowercase();
+                                            if let Some((wid, wurl)) = ws_name_map.get(&key_name) {
+                                                if !self.ws.previews.contains_key(wid) {
+                                                    fetch_previews.push((wid.clone(), wurl.clone()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                ui.allocate_space(vec2(avail_w, card_h));
+                                ui.add_space(gap);
+                                continue;
+                            }
+
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for c_idx in 0..cols {
+                                    let Some(&skin_i) = matching.get(r_idx * cols + c_idx) else {
+                                        continue;
+                                    };
+                                    let is_active = skin_i == self.cfg.active;
+                                    let skin_name = self.cfg.skins[skin_i].name.clone();
+                                    let skin_layers_count = self.cfg.skins[skin_i].layers.len();
+                                    let skin_wanted = self.cfg.skins[skin_i].wanted().clone();
+                                    let layer_specs: Vec<(String, String, f32, f32)> = self.cfg.skins[skin_i]
+                                        .layers
+                                        .iter()
+                                        .take(6)
+                                        .map(|l| (l.zone.clone(), l.picture.clone(), l.opacity, l.brightness))
+                                        .collect();
+
+                                    // Active skin shows its live rendered preview 1:1; other local skins reuse matching Workshop
+                                    // previews (matching exact name or stripping leading "01 " numbering) or a crisp live mockup.
+                                    let lookup_ws = |raw: &str| -> Option<&(String, String)> {
+                                        let low = raw.to_lowercase();
+                                        ws_name_map.get(&low).or_else(|| {
+                                            let trimmed = low.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-' || c == ' ');
+                                            if !trimmed.is_empty() && trimmed != low {
+                                                ws_name_map.get(trimmed)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    };
+                                    let matched_ws_tex = if is_active {
+                                        self.tex.clone()
+                                    } else {
+                                        lookup_ws(&skin_name).and_then(|(wid, wurl)| {
+                                            if !self.ws.previews.contains_key(wid) {
+                                                fetch_previews.push((wid.clone(), wurl.clone()));
+                                            }
+                                            self.ws_preview_tex(wid).cloned()
+                                        })
+                                    };
+
+                                    let mut layer_texes: Vec<(String, TextureHandle, f32, f32)> = Vec::new();
+                                    if matched_ws_tex.is_none() {
+                                        for (zone, path, opacity, brightness) in &layer_specs {
+                                            if let Some(tex) = self.thumb(ctx, path) {
+                                                layer_texes.push((zone.clone(), tex, *opacity, *brightness));
+                                            }
+                                        }
+                                    }
+
+                                    let radius = 12u8;
+                                    let (card_rect, card_resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                                    let hovered = ui.rect_contains_pointer(card_rect);
+                                    if hovered {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+
+                                    if let Some(tex) = &matched_ws_tex {
+                                        paint_skin_card_preview(ui, card_rect, tex, radius);
+                                    } else {
+                                        paint_mini_ableton_skin(ui, card_rect, radius, &skin_wanted, &layer_texes);
+                                    }
+
+                                    glass::paint_title_scrim(ui.painter(), card_rect, radius, card_rect.width() * 0.84, 52.0, 194);
+
+                                    if is_active {
+                                        let badge_r = Rect::from_min_size(card_rect.min + vec2(8.0, 8.0), vec2(68.0, 20.0));
+                                        ui.painter().rect_filled(badge_r, 10.0, tag_acc.gamma_multiply(0.92));
+                                        ui.painter().text(
+                                            badge_r.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            t("АКТИВНЫЙ", "ACTIVE"),
+                                            FontId::proportional(9.5),
+                                            Color32::WHITE,
+                                        );
+                                    }
+
+                                    let mut ctrl_hit = false;
+                                    if hovered {
+                                        let btn_sz = 22.0;
+                                        let mut bx = card_rect.right() - 8.0 - btn_sz;
+                                        let by = card_rect.top() + 8.0;
+                                        if can_delete {
+                                            let dr = Rect::from_min_size(pos2(bx, by), vec2(btn_sz, btn_sz));
+                                            let dresp = ui.interact(dr, ui.id().with(("sh_del", skin_i)), Sense::click());
+                                            let dh = dresp.hovered();
+                                            ui.painter().rect_filled(
+                                                dr,
+                                                11.0,
+                                                if dh {
+                                                    Color32::from_rgba_unmultiplied(215, 48, 72, 225)
+                                                } else {
+                                                    Color32::from_rgba_unmultiplied(12, 12, 18, 195)
+                                                },
+                                            );
+                                            ui.painter().rect_stroke(dr, 11.0, Stroke::new(1.0, Color32::from_white_alpha(52)), StrokeKind::Inside);
+                                            glass::paint_icon(ctx, ui.painter(), dr.shrink(5.5), Icon::Trash, Color32::WHITE);
+                                            if dresp.on_hover_text(t("Удалить скин", "Delete skin")).clicked() {
+                                                delete_local = Some(skin_i);
+                                                ctrl_hit = true;
+                                            }
+                                            bx -= btn_sz + 5.0;
+                                        }
+                                        let er = Rect::from_min_size(pos2(bx, by), vec2(btn_sz, btn_sz));
+                                        let eresp = ui.interact(er, ui.id().with(("sh_ren", skin_i)), Sense::click());
+                                        let eh = eresp.hovered();
+                                        ui.painter().rect_filled(
+                                            er,
+                                            11.0,
+                                            if eh {
+                                                Color32::from_rgba_unmultiplied(64, 66, 86, 225)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(12, 12, 18, 195)
+                                            },
+                                        );
+                                        ui.painter().rect_stroke(er, 11.0, Stroke::new(1.0, Color32::from_white_alpha(52)), StrokeKind::Inside);
+                                        glass::paint_icon(ctx, ui.painter(), er.shrink(5.5), Icon::Edit, Color32::WHITE);
+                                        if eresp.on_hover_text(t("Переименовать", "Rename")).clicked() {
+                                            rename_local = Some(skin_i);
+                                            ctrl_hit = true;
+                                        }
+                                    }
+
+                                    let swatches: Vec<[u8; 3]> = if !skin_wanted.palette.is_empty() {
+                                        skin_wanted.palette.iter().take(4).map(|(rgb, _)| *rgb).collect()
+                                    } else {
+                                        vec![skin_wanted.accent1, skin_wanted.accent2]
+                                    };
+                                    let text_r = Rect::from_min_max(
+                                        pos2(card_rect.left() + 10.0, card_rect.bottom() - 38.0),
+                                        pos2(card_rect.right() - 10.0, card_rect.bottom() - 7.0),
+                                    );
+                                    let mut tu = ui.new_child(UiBuilder::new().max_rect(text_r).layout(Layout::top_down(Align::LEFT)));
+                                    tu.spacing_mut().item_spacing.y = 2.0;
+                                    tu.add(egui::Label::new(RichText::new(&skin_name).size(13.0).strong().color(Color32::WHITE)).truncate());
+                                    tu.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (rr, _) = ui.allocate_exact_size(vec2(30.0, 5.0), Sense::hover());
+                                        paint_color_ribbon(ui.painter(), rr, &swatches);
+                                        let meta = if skin_layers_count == 0 {
+                                            t("только цвета", "colours only").to_string()
+                                        } else if lang::english() {
+                                            format!("{skin_layers_count} art")
+                                        } else {
+                                            format!("{skin_layers_count} арт.")
+                                        };
+                                        ui.label(RichText::new(meta).size(10.5).color(Color32::from_white_alpha(178)));
+                                    });
+
+                                    let h_t = anim::spring_f32(
+                                        ctx,
+                                        Id::new(("sh_local_h", skin_i)),
+                                        if hovered { 1.0 } else { 0.0 },
+                                        Spring::TACTILE,
+                                        self.shot.is_some(),
+                                    )
+                                    .clamp(0.0, 1.0);
+                                    if h_t > 0.01 {
+                                        ui.painter().rect_filled(
+                                            card_rect,
+                                            CornerRadius::same(radius),
+                                            Color32::from_white_alpha((h_t * 10.0).round() as u8),
+                                        );
+                                    }
+                                    let stroke = if is_active {
+                                        Stroke::new(2.0, p.accent)
+                                    } else {
+                                        let col = Color32::from_white_alpha(40).lerp_to_gamma(p.accent.gamma_multiply(0.92), h_t);
+                                        Stroke::new(1.0 + 0.55 * h_t, col)
+                                    };
+                                    ui.painter().rect_stroke(card_rect, radius as f32, stroke, StrokeKind::Inside);
+
+                                    if !ctrl_hit && card_resp.clicked() && !is_active {
+                                        switch_local = Some(skin_i);
+                                    }
+                                }
+                            });
+                            ui.add_space(gap);
+                        }
+                    }
+                    ShelfTab::Workshop => {
+                        if self.ws.loading && ws_pool_len_now == 0 {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(44.0);
+                                ui.spinner();
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(t("Загружаю скины из Мастерской…", "Loading Workshop skins…")).color(p.weak));
+                            });
+                            return;
+                        }
+
+                        let pool: &[WorkshopSkin] = if use_catalogue { &self.ws.catalogue } else { &self.ws.items };
+                        let mut indices: Vec<usize> = pool
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, s)| {
+                                needle.is_empty()
+                                    || s.name.to_lowercase().contains(&needle)
+                                    || s.author.to_lowercase().contains(&needle)
+                                    || s.tags.to_lowercase().contains(&needle)
+                                    || s.description.to_lowercase().contains(&needle)
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+
+                        match self.shelf_sort {
+                            workshop::Sort::New => indices.sort_by(|&a, &b| pool[b].created_at.cmp(&pool[a].created_at)),
+                            workshop::Sort::Popular => indices.sort_by(|&a, &b| {
+                                pool[b].downloads.cmp(&pool[a].downloads).then_with(|| pool[b].likes.cmp(&pool[a].likes))
+                            }),
+                            workshop::Sort::Liked => indices.sort_by(|&a, &b| {
+                                pool[b].likes.cmp(&pool[a].likes).then_with(|| pool[b].downloads.cmp(&pool[a].downloads))
+                            }),
+                        }
+
+                        if indices.is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(44.0);
+                                ui.label(RichText::new(t("В Мастерской по запросу ничего не найдено", "No Workshop skins match your search")).color(p.weak));
+                            });
+                            return;
+                        }
+
+                        let local_name_map: HashMap<String, usize> = self
+                            .cfg
+                            .skins
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| (s.name.to_lowercase(), i))
+                            .collect();
+
+                        let rows = indices.len().div_ceil(cols);
+                        let busy_any = self.ws.installing.is_some();
+
+                        for r_idx in 0..rows {
+                            let row_rect = Rect::from_min_size(ui.cursor().min, vec2(avail_w, card_h));
+                            if !row_rect.intersects(draw_clip) {
+                                if row_rect.intersects(prefetch_clip) {
+                                    for c_idx in 0..cols {
+                                        if let Some(&w_idx) = indices.get(r_idx * cols + c_idx) {
+                                            let item = &pool[w_idx];
+                                            if !self.ws.previews.contains_key(&item.id) {
+                                                fetch_previews.push((item.id.clone(), item.preview_url.clone()));
+                                            }
+                                        }
+                                    }
+                                }
+                                ui.allocate_space(vec2(avail_w, card_h));
+                                ui.add_space(gap);
+                                continue;
+                            }
+
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for c_idx in 0..cols {
+                                    let Some(&w_idx) = indices.get(r_idx * cols + c_idx) else {
+                                        continue;
+                                    };
+                                    let item = &pool[w_idx];
+                                    if !self.ws.previews.contains_key(&item.id) {
+                                        fetch_previews.push((item.id.clone(), item.preview_url.clone()));
+                                    }
+                                    let radius = 12u8;
+                                    let (card_rect, card_resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                                    let hovered = ui.rect_contains_pointer(card_rect);
+                                    if hovered {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+
+                                    let card_bd: Option<glass::Backdrop> = match self.ws_preview_source(&item.id) {
+                                        Some((tex, key, rgb)) => {
+                                            let fitted = paint_skin_card_preview(ui, card_rect, tex, radius);
+                                            Some(glass::Backdrop { key, img: Arc::clone(rgb), bounds: fitted })
+                                        }
+                                        None => {
+                                            ui.painter().rect_filled(card_rect, CornerRadius::same(radius), Color32::from_rgb(9, 9, 13));
+                                            glass::paint_icon(
+                                                ctx,
+                                                ui.painter(),
+                                                Rect::from_center_size(card_rect.center(), vec2(20.0, 20.0)),
+                                                Icon::Sparkle,
+                                                p.weak,
+                                            );
+                                            None
+                                        }
+                                    };
+
+                                    let local_idx = local_name_map.get(&item.name.to_lowercase()).copied();
+                                    let is_active_local = local_idx == Some(self.cfg.active);
+                                    let is_fav = self.is_favorite(&item.id);
+                                    let busy_this = self.ws.installing.as_deref() == Some(item.id.as_str());
+                                    let cta_col = cta_accent_for_skin(item, p.accent);
+
+                                    glass::paint_title_scrim(ui.painter(), card_rect, radius, card_rect.width() * 0.72, 54.0, 192);
+
+                                    let mut ctrl_hit = false;
+
+                                    if is_fav || hovered {
+                                        let lr_box = Rect::from_min_max(
+                                            pos2(card_rect.right() - 62.0, card_rect.top() + 7.0),
+                                            pos2(card_rect.right() - 7.0, card_rect.top() + 31.0),
+                                        );
+                                        let mut lru = ui.new_child(UiBuilder::new().max_rect(lr_box).layout(Layout::right_to_left(Align::Center)));
+                                        if glass::capsule_button(
+                                            &mut lru,
+                                            card_bd.as_ref(),
+                                            Some((Icon::Heart { filled: is_fav }, Color32::WHITE)),
+                                            &item.likes.to_string(),
+                                            11.0,
+                                            Color32::WHITE,
+                                            24.0,
+                                            42.0,
+                                            true,
+                                            |h| {
+                                                if is_fav {
+                                                    Glass::tinted_button(HEART_COLOR, 0.50, h)
+                                                } else {
+                                                    Glass::clear_button(h)
+                                                }
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            like_ws = Some(item.id.clone());
+                                            ctrl_hit = true;
+                                        }
+                                    }
+
+                                    let action_w = 92.0_f32.min(card_rect.width() * 0.42);
+                                    let act_box = Rect::from_min_max(
+                                        pos2(card_rect.right() - 8.0 - action_w, card_rect.bottom() - 32.0),
+                                        pos2(card_rect.right() - 8.0, card_rect.bottom() - 7.0),
+                                    );
+                                    let mut au = ui.new_child(UiBuilder::new().max_rect(act_box).layout(Layout::right_to_left(Align::Center)));
+                                    if busy_this {
+                                        au.spinner();
+                                    } else if let Some(l_idx) = local_idx {
+                                        let lbl = if is_active_local { t("Активен", "Active") } else { t("Выбрать", "Use") };
+                                        let col = Color32::from_rgb(54, 185, 112);
+                                        if glass::capsule_button(
+                                            &mut au,
+                                            card_bd.as_ref(),
+                                            Some((Icon::Check, Color32::WHITE)),
+                                            lbl,
+                                            11.0,
+                                            Color32::WHITE,
+                                            25.0,
+                                            0.0,
+                                            !is_active_local,
+                                            |h| Glass::tinted_button(col, 0.48, h),
+                                        )
+                                        .clicked()
+                                        {
+                                            switch_local = Some(l_idx);
+                                            ctrl_hit = true;
+                                        }
+                                    } else if glass::capsule_button(
+                                        &mut au,
+                                        card_bd.as_ref(),
+                                        Some((Icon::Download, Color32::WHITE)),
+                                        t("Взять", "Install"),
+                                        11.0,
+                                        Color32::WHITE,
+                                        25.0,
+                                        0.0,
+                                        !busy_any,
+                                        |h| Glass::tinted_button(cta_col, 0.46, h),
+                                    )
+                                    .on_hover_text(t("Скачать и сразу применить скин", "Download and apply this skin right away"))
+                                    .clicked()
+                                    {
+                                        install_ws = Some(item.clone());
+                                        ctrl_hit = true;
+                                    }
+
+                                    let title_r = Rect::from_min_max(
+                                        pos2(card_rect.left() + 10.0, card_rect.bottom() - 38.0),
+                                        pos2((card_rect.right() - action_w - 14.0).max(card_rect.left() + 80.0), card_rect.bottom() - 7.0),
+                                    );
+                                    let mut lu = ui.new_child(UiBuilder::new().max_rect(title_r).layout(Layout::top_down(Align::LEFT)));
+                                    lu.spacing_mut().item_spacing.y = 1.5;
+                                    lu.add(egui::Label::new(RichText::new(&item.name).size(13.0).strong().color(Color32::WHITE)).truncate());
+                                    lu.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{} {}", t("от", "by"), item.author))
+                                                    .font(italic_font(10.5))
+                                                    .color(Color32::from_white_alpha(185)),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if !item.colors.is_empty() {
+                                            let (rr, _) = ui.allocate_exact_size(vec2(24.0, 4.5), Sense::hover());
+                                            paint_color_ribbon(ui.painter(), rr, &item.colors);
+                                        }
+                                    });
+
+                                    let h_t = anim::spring_f32(
+                                        ctx,
+                                        Id::new(("sh_ws_h", &item.id)),
+                                        if hovered { 1.0 } else { 0.0 },
+                                        Spring::TACTILE,
+                                        self.shot.is_some(),
+                                    )
+                                    .clamp(0.0, 1.0);
+                                    if h_t > 0.01 {
+                                        ui.painter().rect_filled(
+                                            card_rect,
+                                            CornerRadius::same(radius),
+                                            Color32::from_white_alpha((h_t * 10.0).round() as u8),
+                                        );
+                                    }
+                                    let stroke = if is_active_local {
+                                        Stroke::new(1.8, p.accent)
+                                    } else {
+                                        let col = Color32::from_white_alpha(40).lerp_to_gamma(p.accent.gamma_multiply(0.92), h_t);
+                                        Stroke::new(1.0 + 0.55 * h_t, col)
+                                    };
+                                    ui.painter().rect_stroke(card_rect, radius as f32, stroke, StrokeKind::Inside);
+
+                                    if !ctrl_hit {
+                                        if card_resp.double_clicked() {
+                                            if let Some(l_idx) = local_idx {
+                                                switch_local = Some(l_idx);
+                                            } else if !busy_any {
+                                                install_ws = Some(item.clone());
+                                            }
+                                        } else if card_resp.clicked() {
+                                            zoom_ws = Some(item.clone());
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(gap);
+                        }
+                    }
+                }
+            });
+
+        for (id, url) in fetch_previews {
+            self.ensure_workshop_preview(ctx, &id, &url);
+        }
+        if let Some(idx) = switch_local {
+            if idx < self.cfg.skins.len() {
+                self.cfg.active = idx;
+                self.sel = None;
+                self.drag = None;
+            }
+        }
+        if let Some(idx) = rename_local {
+            if idx < self.cfg.skins.len() {
+                self.cfg.active = idx;
+                self.sel = None;
+                self.dialog = Some(Dialog::Rename(self.cfg.skins[idx].name.clone()));
+                self.focus_dialog = true;
+            }
+        }
+        if let Some(idx) = delete_local {
+            if idx < self.cfg.skins.len() && self.cfg.skins.len() > 1 {
+                self.cfg.active = idx;
+                self.sel = None;
+                self.dialog = Some(Dialog::Delete);
+            }
+        }
+        if let Some(item) = install_ws {
+            self.install_workshop_skin(ctx, item);
+        }
+        if let Some(item) = zoom_ws {
+            self.ws.zoom = Some(item);
+        }
+        if let Some(id) = like_ws {
+            self.toggle_favorite(ctx, &id);
         }
     }
 
@@ -3976,34 +4850,34 @@ impl Editor {
         let mine_count = base_pool.iter().filter(|s| self.is_owned(&s.id)).count();
         let installed_count = base_pool.iter().filter(|s| self.ws.installed_ids.contains(&s.id)).count();
         let featured_count = base_pool.iter().filter(|s| s.downloads >= 2 || s.likes >= 1).count();
-        let color_counts: [usize; 7] = ALL_COLOR_BUCKETS.map(|b| base_pool.iter().filter(|s| skin_matches_color(s, b)).count());
-        let size_counts: [usize; 3] = [SizeBucket::Small, SizeBucket::Medium, SizeBucket::Large]
-            .map(|b| base_pool.iter().filter(|s| skin_matches_size(s, b)).count());
+        let color_counts = self.ws.color_counts;
+        let size_counts = self.ws.size_counts;
 
-        let visible_items: Vec<WorkshopSkin> = self
+        let visible_indices: Vec<usize> = self
             .ws
             .items
             .iter()
-            .filter(|s| self.ws_item_matches_scope(s))
-            .cloned()
+            .enumerate()
+            .filter_map(|(i, s)| self.ws_item_matches_scope(s).then_some(i))
             .collect();
 
-        let hero_item = self
+        let hero_idx = self
             .ws
             .selected
             .as_deref()
-            .and_then(|id| visible_items.iter().find(|s| s.id == id))
-            .or_else(|| visible_items.first())
-            .cloned();
+            .and_then(|id| visible_indices.iter().copied().find(|&i| self.ws.items[i].id == id))
+            .or_else(|| visible_indices.first().copied());
 
         // Discover top-downloaded & top-liked badges dynamically across visible items
-        let top_dl_id = visible_items
+        let top_dl_id = visible_indices
             .iter()
+            .map(|&i| &self.ws.items[i])
             .filter(|s| s.downloads > 0)
             .max_by_key(|s| s.downloads)
             .map(|s| s.id.clone());
-        let top_like_id = visible_items
+        let top_like_id = visible_indices
             .iter()
+            .map(|&i| &self.ws.items[i])
             .filter(|s| s.likes > 0 && top_dl_id.as_deref() != Some(s.id.as_str()))
             .max_by_key(|s| s.likes)
             .map(|s| s.id.clone());
@@ -4107,86 +4981,58 @@ impl Editor {
                         self.ws.filter_open = !self.ws.filter_open;
                     }
 
-                    // Authentic dark-crystal `<lg-navbar>` Sort Dock (`Newest | Popular | Top | ♥ Saved`)
+                    // Authentic dark-crystal spring-gliding `<lg-navbar>` Sort Dock (`Newest | Popular | Top | ♥ Saved`)
                     let fav_text = if fav_count > 0 {
                         format!("{} · {fav_count}", t("Избранное", "Saved"))
                     } else {
                         t("Избранное", "Saved").to_string()
                     };
-                    let tabs: [(&str, Option<Icon>, bool, bool); 4] = [
-                        (t("Новые", "Newest"), None, !self.ws.only_favorites && self.ws.sort == workshop::Sort::New, false),
-                        (t("Популярные", "Popular"), None, !self.ws.only_favorites && self.ws.sort == workshop::Sort::Popular, false),
-                        (t("Топ", "Top"), None, !self.ws.only_favorites && self.ws.sort == workshop::Sort::Liked, false),
-                        (fav_text.as_str(), Some(Icon::Heart { filled: true }), self.ws.only_favorites, true),
+                    let sort_tabs = [
+                        NavTab { label: t("Новые", "Newest"), icon: None, active_tint: None, hover_tip: None },
+                        NavTab { label: t("Популярные", "Popular"), icon: None, active_tint: None, hover_tip: None },
+                        NavTab { label: t("Топ", "Top"), icon: None, active_tint: None, hover_tip: None },
+                        NavTab {
+                            label: fav_text.as_str(),
+                            icon: Some((Icon::Heart { filled: true }, HEART_COLOR)),
+                            active_tint: Some(HEART_COLOR),
+                            hover_tip: None,
+                        },
                     ];
-                    let tab_ws: Vec<f32> = tabs
-                        .iter()
-                        .map(|(lbl, ic, _, _)| {
-                            let tw = ui.painter().layout_no_wrap((*lbl).to_string(), FontId::proportional(13.0), Color32::WHITE).size().x;
-                            (tw + if ic.is_some() { 19.0 } else { 0.0 } + 24.0).ceil()
-                        })
-                        .collect();
-                    let dock_w: f32 = tab_ws.iter().sum::<f32>() + 3.0 * 3.0 + 8.0;
-                    let (dock_rect, _) = ui.allocate_exact_size(vec2(dock_w, 36.0), Sense::hover());
-                    glass::paint_surface(ui, bd.as_ref(), dock_rect, Glass::navbar());
-                    let mut du = ui.new_child(
-                        UiBuilder::new()
-                            .max_rect(dock_rect.shrink2(vec2(4.0, 4.0)))
-                            .layout(Layout::left_to_right(Align::Center)),
-                    );
-                    du.spacing_mut().item_spacing.x = 3.0;
-                    for (idx, ((lbl, ic, active, rose), w)) in tabs.iter().zip(tab_ws.iter()).enumerate() {
-                        let fg = if *active { Color32::WHITE } else { Color32::from_white_alpha(180) };
-                        let ic_pair = ic.map(|i| {
-                            let col = if *active {
-                                Color32::WHITE
-                            } else if *rose {
-                                HEART_COLOR
-                            } else {
-                                Color32::from_white_alpha(180)
-                            };
-                            (i, col)
-                        });
-                        let r = glass::capsule_button(
-                            &mut du,
-                            if *active { bd.as_ref() } else { None },
-                            ic_pair,
-                            lbl,
-                            13.0,
-                            fg,
-                            28.0,
-                            *w,
-                            true,
-                            |h| {
-                                if *active {
-                                    if *rose {
-                                        Glass::tinted_button(HEART_COLOR, 0.50, h)
-                                    } else {
-                                        Glass::navbar_indicator(h)
-                                    }
-                                } else {
-                                    Glass::ghost_tab(h)
+                    let active_sort_tab = if self.ws.only_favorites {
+                        3
+                    } else {
+                        match self.ws.sort {
+                            workshop::Sort::New => 0,
+                            workshop::Sort::Popular => 1,
+                            workshop::Sort::Liked => 2,
+                        }
+                    };
+                    if let Some(idx) = glass::sliding_navbar(
+                        ui,
+                        Id::new("ws_sort_dock"),
+                        bd.as_ref(),
+                        &sort_tabs,
+                        active_sort_tab,
+                        36.0,
+                        13.0,
+                        self.shot.is_some(),
+                    ) {
+                        match idx {
+                            0..=2 => {
+                                let target = match idx {
+                                    0 => workshop::Sort::New,
+                                    1 => workshop::Sort::Popular,
+                                    _ => workshop::Sort::Liked,
+                                };
+                                let need_fetch = self.ws.sort != target;
+                                self.ws.only_favorites = false;
+                                self.ws.sort = target;
+                                if need_fetch {
+                                    do_refresh = true;
                                 }
-                            },
-                        );
-                        if r.clicked() {
-                            match idx {
-                                0..=2 => {
-                                    let target = match idx {
-                                        0 => workshop::Sort::New,
-                                        1 => workshop::Sort::Popular,
-                                        _ => workshop::Sort::Liked,
-                                    };
-                                    let need_fetch = self.ws.sort != target;
-                                    self.ws.only_favorites = false;
-                                    self.ws.sort = target;
-                                    if need_fetch {
-                                        do_refresh = true;
-                                    }
-                                }
-                                _ => {
-                                    self.ws.only_favorites = !self.ws.only_favorites;
-                                }
+                            }
+                            _ => {
+                                self.ws.only_favorites = !self.ws.only_favorites;
                             }
                         }
                     }
@@ -4322,7 +5168,7 @@ impl Editor {
                         self.paint_ws_filter_sidebar(
                             &mut sbu,
                             bd.as_ref(),
-                            visible_items.len(),
+                            visible_indices.len(),
                             total_count,
                             [featured_count, fav_count, installed_count, mine_count],
                             &color_counts,
@@ -4348,7 +5194,7 @@ impl Editor {
                                 });
                                 return;
                             }
-                            let Some(hero) = hero_item.as_ref() else {
+                            let Some(hero) = hero_idx.and_then(|i| self.ws.items.get(i)) else {
                                 ui.vertical_centered(|ui| {
                                     ui.add_space(140.0);
                                     ui.label(
@@ -4396,7 +5242,11 @@ impl Editor {
                                 return;
                             };
 
-                            let others: Vec<&WorkshopSkin> = visible_items.iter().filter(|s| s.id != hero.id).collect();
+                            let others: Vec<&WorkshopSkin> = visible_indices
+                                .iter()
+                                .filter_map(|&i| self.ws.items.get(i))
+                                .filter(|s| s.id != hero.id)
+                                .collect();
                             let gap = COL_GAP;
                             let aspect = 2.40_f32;
                             let avail_w = (ui.available_width() - 4.0).max(480.0);
@@ -4489,7 +5339,26 @@ impl Editor {
 
                                 let total_with_tile = total_slots + usize::from(show_share_tile);
                                 let rows = total_with_tile.div_ceil(cols);
+                                let view_clip = ui.clip_rect();
+                                let draw_clip = view_clip.expand(40.0);
+                                let prefetch_clip = view_clip.expand(520.0);
                                 for r_idx in 0..rows {
+                                    let row_rect = Rect::from_min_size(ui.cursor().min, vec2(avail_w, card_h));
+                                    if !row_rect.intersects(draw_clip) {
+                                        if row_rect.intersects(prefetch_clip) {
+                                            for c_idx in 0..cols {
+                                                let idx = r_idx * cols + c_idx;
+                                                if let Some(item) = bottom_grid.get(idx) {
+                                                    if !self.ws.previews.contains_key(&item.id) {
+                                                        act.fetch_previews.push((item.id.clone(), item.preview_url.clone()));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        ui.allocate_space(vec2(avail_w, card_h));
+                                        ui.add_space(gap);
+                                        continue;
+                                    }
                                     ui.horizontal_top(|ui| {
                                         ui.spacing_mut().item_spacing.x = gap;
                                         for c_idx in 0..cols {
@@ -4577,89 +5446,91 @@ impl Editor {
         if let Some((skin_id, skin_name)) = act.report {
             self.ws.report = Some(ReportDraft { skin_id, skin_name, reason: String::new(), submitting: false, error: None });
         }
+    }
 
-        // Full-size preview lightbox when clicking inspector preview
-        if let Some(item) = self.ws.zoom.clone() {
-            let screen = ctx.screen_rect();
-            let mut close_zoom = false;
-            let mut install_zoom = false;
-            let z_w = (screen.width() - 140.0).clamp(580.0, 1020.0);
-            let zmodal = egui::Modal::new(Id::new("workshop_zoom"))
-                .frame(
-                    egui::Frame::new()
-                        .fill(p.window)
-                        .stroke(Stroke::new(1.0, p.line))
-                        .corner_radius(16.0)
-                        .inner_margin(Margin::same(18)),
-                )
-                .show(ctx, |ui| {
-                    ui.set_width(z_w);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&item.name).size(19.0).strong().color(p.title));
-                        ui.label(RichText::new(format!("{} {}", t("от", "by"), item.author)).color(p.accent));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if icon(ui, "✕", t("Закрыть", "Close")).clicked() {
-                                close_zoom = true;
-                            }
-                        });
-                    });
-                    ui.add_space(10.0);
-                    if let Some(tex) = self.ws_preview_tex(&item.id) {
-                        let sz = tex.size();
-                        let h = (z_w * sz[1] as f32 / sz[0].max(1) as f32).min(screen.height() - 250.0);
-                        let w = h * sz[0] as f32 / sz[1].max(1) as f32;
-                        let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-                        paint_rounded_image(ui, r, tex, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), CornerRadius::same(10));
-                        ui.painter().rect_stroke(r, 10.0, Stroke::new(1.0, p.line), StrokeKind::Outside);
-                    }
-                    if !item.description.is_empty() {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new(&item.description).color(p.text));
-                    }
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let z_acc = cta_accent_for_skin(&item, p.accent);
-                        if glass::capsule_button(
-                            ui,
-                            bd.as_ref(),
-                            Some((Icon::Download, Color32::WHITE)),
-                            t("Установить скин", "Install skin"),
-                            13.0,
-                            Color32::WHITE,
-                            34.0,
-                            164.0,
-                            self.ws.installing.is_none(),
-                            |h| Glass::tinted_button(z_acc, 0.52, h),
-                        )
-                        .clicked()
-                        {
-                            install_zoom = true;
-                        }
-                        if glass::capsule_button(
-                            ui,
-                            bd.as_ref(),
-                            None,
-                            t("Закрыть", "Close"),
-                            13.0,
-                            Color32::WHITE,
-                            34.0,
-                            0.0,
-                            true,
-                            Glass::clear_button,
-                        )
-                        .clicked()
-                        {
+    fn workshop_zoom_modal(&mut self, ctx: &egui::Context) {
+        let Some(item) = self.ws.zoom.clone() else { return };
+        let p = pal();
+        let bd = self.screen_backdrop(ctx);
+        let screen = ctx.screen_rect();
+        let mut close_zoom = false;
+        let mut install_zoom = false;
+        let z_w = (screen.width() - 140.0).clamp(580.0, 1020.0);
+        let zmodal = egui::Modal::new(Id::new("workshop_zoom"))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.window)
+                    .stroke(Stroke::new(1.0, p.line))
+                    .corner_radius(16.0)
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(z_w);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&item.name).size(19.0).strong().color(p.title));
+                    ui.label(RichText::new(format!("{} {}", t("от", "by"), item.author)).color(p.accent));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon(ui, "✕", t("Закрыть", "Close")).clicked() {
                             close_zoom = true;
                         }
                     });
                 });
-            if install_zoom {
-                self.ws.zoom = None;
-                self.install_workshop_skin(ctx, item);
-            } else if close_zoom || zmodal.should_close() {
-                self.ws.zoom = None;
-            }
+                ui.add_space(10.0);
+                if let Some(tex) = self.ws_preview_tex(&item.id) {
+                    let sz = tex.size();
+                    let h = (z_w * sz[1] as f32 / sz[0].max(1) as f32).min(screen.height() - 250.0);
+                    let w = h * sz[0] as f32 / sz[1].max(1) as f32;
+                    let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                    paint_rounded_image(ui, r, tex, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), CornerRadius::same(10));
+                    ui.painter().rect_stroke(r, 10.0, Stroke::new(1.0, p.line), StrokeKind::Outside);
+                }
+                if !item.description.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(&item.description).color(p.text));
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let z_acc = cta_accent_for_skin(&item, p.accent);
+                    if glass::capsule_button(
+                        ui,
+                        bd.as_ref(),
+                        Some((Icon::Download, Color32::WHITE)),
+                        t("Установить скин", "Install skin"),
+                        13.0,
+                        Color32::WHITE,
+                        34.0,
+                        164.0,
+                        self.ws.installing.is_none(),
+                        |h| Glass::tinted_button(z_acc, 0.52, h),
+                    )
+                    .clicked()
+                    {
+                        install_zoom = true;
+                    }
+                    if glass::capsule_button(
+                        ui,
+                        bd.as_ref(),
+                        None,
+                        t("Закрыть", "Close"),
+                        13.0,
+                        Color32::WHITE,
+                        34.0,
+                        0.0,
+                        true,
+                        Glass::clear_button,
+                    )
+                    .clicked()
+                    {
+                        close_zoom = true;
+                    }
+                });
+            });
+        if install_zoom {
+            self.ws.zoom = None;
+            self.install_workshop_skin(ctx, item);
+        } else if close_zoom || zmodal.should_close() {
+            self.ws.zoom = None;
         }
     }
 
@@ -5081,12 +5952,16 @@ impl Editor {
 
     fn paint_bento_hero(&self, ui: &mut egui::Ui, item: &WorkshopSkin, size: egui::Vec2, act: &mut BentoActions) {
         let p = pal();
-        if !self.ws.previews.contains_key(&item.id) {
-            act.fetch_previews.push((item.id.clone(), item.preview_url.clone()));
-        }
         let radius = 18u8;
         let liked = self.is_favorite(&item.id);
         let (rect, art_resp) = ui.allocate_exact_size(size, Sense::click());
+        let view_clip = ui.clip_rect();
+        if rect.intersects(view_clip.expand(520.0)) && !self.ws.previews.contains_key(&item.id) {
+            act.fetch_previews.push((item.id.clone(), item.preview_url.clone()));
+        }
+        if !rect.intersects(view_clip.expand(40.0)) {
+            return;
+        }
         let card_hovered = ui.rect_contains_pointer(rect);
 
         // Ambient floating elevation shadow beneath the full-bleed Hero skin poster
@@ -5110,7 +5985,7 @@ impl Editor {
                     Icon::Sparkle,
                     p.weak,
                 );
-                self.screen_backdrop(ui.ctx())
+                None
             }
         };
 
@@ -5431,12 +6306,16 @@ impl Editor {
         act: &mut BentoActions,
     ) {
         let p = pal();
-        if !self.ws.previews.contains_key(&item.id) {
-            act.fetch_previews.push((item.id.clone(), item.preview_url.clone()));
-        }
         let radius = 15u8;
         let is_fav = self.is_favorite(&item.id);
         let (card_rect, card_resp) = ui.allocate_exact_size(size, Sense::click());
+        let view_clip = ui.clip_rect();
+        if card_rect.intersects(view_clip.expand(520.0)) && !self.ws.previews.contains_key(&item.id) {
+            act.fetch_previews.push((item.id.clone(), item.preview_url.clone()));
+        }
+        if !card_rect.intersects(view_clip.expand(40.0)) {
+            return;
+        }
         let hovered = ui.rect_contains_pointer(card_rect);
         if hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -5463,7 +6342,7 @@ impl Editor {
                     Icon::Sparkle,
                     p.weak,
                 );
-                self.screen_backdrop(ui.ctx())
+                None
             }
         };
 
@@ -5568,13 +6447,24 @@ impl Editor {
             }
         });
 
-        // Crisp Fresnel glass rim that illuminates cleanly on hover
-        let stroke = if hovered {
-            Stroke::new(1.4, p.accent.gamma_multiply(0.95))
-        } else {
-            Stroke::new(1.0, Color32::from_white_alpha(44))
-        };
-        ui.painter().rect_stroke(card_rect, radius as f32, stroke, StrokeKind::Inside);
+        // Crisp Fresnel glass rim that smoothly illuminates with tactile spring physics on hover
+        let h_t = anim::spring_f32(
+            ui.ctx(),
+            Id::new(("ws_card_h", &item.id)),
+            if hovered { 1.0 } else { 0.0 },
+            Spring::TACTILE,
+            self.shot.is_some(),
+        )
+        .clamp(0.0, 1.0);
+        if h_t > 0.01 {
+            ui.painter().rect_filled(
+                card_rect,
+                CornerRadius::same(radius),
+                Color32::from_white_alpha((h_t * 10.0).round() as u8),
+            );
+        }
+        let rim_col = Color32::from_white_alpha(44).lerp_to_gamma(p.accent.gamma_multiply(0.95), h_t);
+        ui.painter().rect_stroke(card_rect, radius as f32, Stroke::new(1.0 + 0.6 * h_t, rim_col), StrokeKind::Inside);
 
         if !heart_clicked {
             if card_resp.clicked() {
@@ -6029,8 +6919,10 @@ impl Editor {
 
     fn receive_ai_commands(&mut self, ctx: &egui::Context) {
         while let Ok(req) = self.ai.rx.try_recv() {
-            self.ai.last_activity = Some((req.summary.clone(), Instant::now()));
             let result = self.handle_ai_cmd(ctx, req.cmd);
+            let ok = result.is_ok();
+            self.ai.activity_log.insert(0, (req.summary.clone(), ok, Instant::now()));
+            self.ai.activity_log.truncate(6);
             let _ = req.reply.send(result);
             ctx.request_repaint();
         }
@@ -6420,10 +7312,8 @@ impl Editor {
                     item.description = description;
                     item.tags = tags;
                 }
-                if !self.ws.catalogue.is_empty() {
-                    self.ws.quick_tags = collect_top_tags(&self.ws.catalogue);
-                } else if self.ws.query.trim().is_empty() {
-                    self.ws.quick_tags = collect_top_tags(&self.ws.items);
+                if !self.ws.catalogue.is_empty() || self.ws.query.trim().is_empty() {
+                    self.ws.rebuild_catalogue_stats();
                 }
                 self.toast(t("Изменения в Мастерской сохранены", "Workshop changes saved"));
                 Ok(ApiPayload::Json(json!({ "ok": true })))
@@ -6434,10 +7324,8 @@ impl Editor {
                 self.cfg.owned_skins.remove(&skin_id);
                 self.cfg.favorites.retain(|x| x != &skin_id);
                 self.ws.previews.remove(&skin_id);
-                if !self.ws.catalogue.is_empty() {
-                    self.ws.quick_tags = collect_top_tags(&self.ws.catalogue);
-                } else if self.ws.query.trim().is_empty() {
-                    self.ws.quick_tags = collect_top_tags(&self.ws.items);
+                if !self.ws.catalogue.is_empty() || self.ws.query.trim().is_empty() {
+                    self.ws.rebuild_catalogue_stats();
                 }
                 if self.ws.query.trim().is_empty() {
                     self.ws.approved_count = Some(self.ws.items.len() as u64);
@@ -6650,17 +7538,56 @@ impl Editor {
                             .small()
                             .color(p.weak),
                         );
-                        if let Some((summary, at)) = &self.ai.last_activity {
-                            ui.add_space(5.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "● {}: {summary} ({}s)",
-                                    t("Последний запрос", "Last request"),
-                                    at.elapsed().as_secs()
-                                ))
-                                .small()
-                                .color(p.accent2),
-                            );
+                        if !self.ai.activity_log.is_empty() {
+                            ui.add_space(9.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(t("ЖИВОЙ ЛОГ АГЕНТА (TRACE)", "LIVE AGENT TRACE"))
+                                        .font(mono_font(10.0))
+                                        .color(p.accent),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let n = self.ai.activity_log.len();
+                                    ui.label(RichText::new(format!("{n} calls")).font(mono_font(10.0)).color(p.weak));
+                                });
+                            });
+                            ui.add_space(4.0);
+                            for (summary, ok, at) in &self.ai.activity_log {
+                                let secs = at.elapsed().as_secs();
+                                let ago = if secs < 60 { format!("{secs}s") } else { format!("{}m", secs / 60) };
+                                let (verb, rest) = summary.split_once(' ').unwrap_or(("MCP", summary.as_str()));
+                                let badge_col = if !*ok {
+                                    Color32::from_rgb(235, 80, 96)
+                                } else if verb.starts_with("POST") || verb.starts_with("PUT") {
+                                    p.accent
+                                } else if verb.starts_with("DELETE") {
+                                    Color32::from_rgb(235, 110, 88)
+                                } else {
+                                    ok_green
+                                };
+                                egui::Frame::new()
+                                    .fill(p.deep.gamma_multiply(0.85))
+                                    .stroke(Stroke::new(1.0, Color32::from_white_alpha(18)))
+                                    .corner_radius(6.0)
+                                    .inner_margin(Margin::symmetric(8, 4))
+                                    .show(ui, |ui| {
+                                        ui.set_width(w - 42.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.label(
+                                                RichText::new(if *ok { "✓" } else { "✕" })
+                                                    .font(mono_font(10.5))
+                                                    .color(if *ok { ok_green } else { Color32::from_rgb(255, 110, 110) }),
+                                            );
+                                            ui.label(RichText::new(verb).font(mono_font(10.5)).strong().color(badge_col));
+                                            ui.add(egui::Label::new(RichText::new(rest).font(mono_font(10.5)).color(p.text)).truncate());
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                ui.label(RichText::new(ago).font(mono_font(10.0)).color(p.weak));
+                                            });
+                                        });
+                                    });
+                                ui.add_space(3.0);
+                            }
                         }
                     });
             });
@@ -6738,6 +7665,7 @@ impl Editor {
                     .items
                     .iter()
                     .filter(|it| self.ws_item_matches_scope(it))
+                    .take(12)
                     .all(|it| !matches!(self.ws.previews.get(&it.id), None | Some(WsPreview::Loading))));
         let ready = (self.ws.open || self.tex.is_some()) && ws_ready;
         let Some(shot) = &mut self.shot else { return };
@@ -6759,7 +7687,7 @@ impl Editor {
         } else if !shot.asked && frames > 45 && ready {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             shot.asked = true;
-        } else if frames > 900 {
+        } else if shot.started.elapsed() > Duration::from_secs(25) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -6789,6 +7717,7 @@ impl eframe::App for Editor {
         }
         self.dialogs(ctx);
         self.update_dialog(ctx);
+        self.workshop_zoom_modal(ctx);
         self.share_modal(ctx);
         self.edit_modal(ctx);
         self.delete_modal(ctx);
