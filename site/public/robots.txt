@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://maximus657.github.io/ableton-skin-lab/sitemap.xml
