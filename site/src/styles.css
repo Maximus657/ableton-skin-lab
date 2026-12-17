@@ -308,6 +308,10 @@ h3 {
   color: var(--text);
 }
 
+.skin-tabs button:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .skin-tabs button[aria-pressed='true'] {
   color: var(--text);
   border-bottom-color: var(--text);
