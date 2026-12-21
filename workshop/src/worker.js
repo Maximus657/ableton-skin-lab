@@ -802,65 +802,6 @@ async function verifySkinOwner(env, skinId, ownerToken) {
   return { skin };
 }
 
-async function handleAuthorUpdatePackage(request, env) {
-  const cl = Number.parseInt(request.headers.get("Content-Length") ?? "0", 10);
-  if (cl > MAX_MULTIPART_BYTES) {
-    return json({ error: "File is too large (max 12 MB)" }, 413);
-  }
-  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-  if (!(await checkRateLimit(env, `edit:${ip}`, EDIT_LIMIT_PER_HOUR))) {
-    return json({ error: "Too many edits, try again later" }, 429);
-  }
-  let form;
-  try {
-    form = await request.formData();
-  } catch {
-    return json({ error: "Invalid multipart form" }, 400);
-  }
-  const skinId = cleanText(form.get("skin_id"), 32);
-  const ownerToken = String(form.get("owner_token") ?? "").trim().toLowerCase();
-  const auth = await verifySkinOwner(env, skinId, ownerToken);
-  if (auth.error) return auth.error;
-  const { skin } = auth;
-
-  const pkgFile = form.get("package");
-  const prevFile = form.get("preview");
-  if (!(pkgFile instanceof File) || !(prevFile instanceof File)) {
-    return json({ error: "Missing package or preview" }, 400);
-  }
-  if (pkgFile.size < 22 || pkgFile.size > MAX_PACKAGE_BYTES) {
-    return json({ error: "Package size must be under 12 MB" }, 400);
-  }
-  if (prevFile.size < 32 || prevFile.size > MAX_PREVIEW_BYTES) {
-    return json({ error: "Preview image must be under 2 MB" }, 400);
-  }
-  const [pkgBuf, prevBuf] = await Promise.all([pkgFile.arrayBuffer(), prevFile.arrayBuffer()]);
-  const pkgBytes = new Uint8Array(pkgBuf);
-  const prevBytes = new Uint8Array(prevBuf);
-  if (!isZip(pkgBytes)) return json({ error: "Package must be a valid .skinlab archive" }, 400);
-  const imgInfo = detectImage(prevBytes);
-  if (!imgInfo) return json({ error: "Preview must be a valid JPEG, PNG, or WebP image" }, 400);
-
-  const packageKey = `skins/${skin.id}.skinlab`;
-  const previewKey = `previews/${skin.id}.${imgInfo.ext}`;
-  const packageSha256 = await sha256Hex(pkgBuf);
-  const colors = sanitizeColors(form.get("colors"));
-  const description = form.has("description") ? cleanText(form.get("description"), 300) : skin.description;
-
-  await Promise.all([
-    env.BUCKET.put(packageKey, pkgBuf, { httpMetadata: { contentType: "application/octet-stream" } }),
-    env.BUCKET.put(previewKey, prevBuf, { httpMetadata: { contentType: imgInfo.mime } }),
-  ]);
-
-  await env.DB.prepare(
-    "UPDATE skins SET description = ?, colors_json = ?, preview_key = ?, preview_type = ?, package_key = ?, package_size = ?, package_sha256 = ? WHERE id = ?"
-  )
-    .bind(description, JSON.stringify(colors), previewKey, imgInfo.mime, packageKey, pkgBytes.byteLength, packageSha256, skin.id)
-    .run();
-
-  return json({ ok: true, id: skin.id, sha256: packageSha256, size: pkgBytes.byteLength });
-}
-
 async function handleAuthorEdit(request, env, ctx) {
   const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
   if (!(await checkRateLimit(env, `edit:${ip}`, EDIT_LIMIT_PER_HOUR))) {
@@ -1297,9 +1238,6 @@ export default {
       }
       if (request.method === "POST" && path === "/api/skin/edit") {
         return await handleAuthorEdit(request, env, ctx);
-      }
-      if (request.method === "POST" && path === "/api/skin/update") {
-        return await handleAuthorUpdatePackage(request, env);
       }
       if (request.method === "POST" && path === "/api/skin/delete") {
         return await handleAuthorDelete(request, env, ctx);

@@ -15,6 +15,7 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_APP, WM_CLOSE};
 
 use crate::lang::t;
+use crate::workshop::WorkshopSkin;
 
 pub const APP_NAME: &str = "Ableton Skin Lab";
 /// the editor's window: winit's class and our title
@@ -168,6 +169,9 @@ pub struct Skin {
     /// colours being tried in the editor; Live keeps `colors` until they are applied
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<Colors>,
+    /// id of its copy in the Workshop, when it was installed from there or published there
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workshop: Option<String>,
 }
 
 impl Default for Skin {
@@ -178,7 +182,7 @@ impl Default for Skin {
 
 impl Skin {
     pub fn new(name: &str) -> Self {
-        Skin { name: name.to_string(), colors: Colors::default(), layers: Vec::new(), panels: BTreeMap::new(), readable: 1.0, draft: None }
+        Skin { name: name.to_string(), colors: Colors::default(), layers: Vec::new(), panels: BTreeMap::new(), readable: 1.0, draft: None, workshop: None }
     }
 
     /// The colours the editor shows: the draft, if any.
@@ -220,6 +224,10 @@ pub struct Config {
     pub favorites: Vec<String>,
     /// Per-skin secret owner tokens returned on Workshop upload (skin_id -> token)
     pub owned_skins: BTreeMap<String, String>,
+    /// The skins know their Workshop copies by id. False in settings from the versions that went by
+    /// the name; `link_workshop` then finds the ids once.
+    #[serde(default)]
+    pub workshop_linked: bool,
     /// Optional local AI API + MCP server settings
     pub ai_api: AiApiConfig,
     /// Silently download and apply new GitHub releases automatically
@@ -236,6 +244,7 @@ impl Default for Config {
             author: String::new(),
             favorites: Vec::new(),
             owned_skins: BTreeMap::new(),
+            workshop_linked: true,
             ai_api: AiApiConfig::default(),
             auto_update: true,
         }
@@ -243,6 +252,23 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The skin that was installed from, or published as, the Workshop skin `id`.
+    pub fn workshop_copy(&self, id: &str) -> Option<usize> {
+        self.skins.iter().position(|s| s.workshop.as_deref() == Some(id))
+    }
+
+    /// Gives the skins of an older version the ids of the Workshop skins they share the name with.
+    /// Not the first skin everybody starts with: its name says nothing.
+    pub fn link_workshop(&mut self, catalogue: &[WorkshopSkin]) {
+        if std::mem::replace(&mut self.workshop_linked, true) {
+            return;
+        }
+        for skin in self.skins.iter_mut().filter(|s| s.workshop.is_none() && !["Мой скин", "My skin"].contains(&s.name.as_str())) {
+            let name = skin.name.to_lowercase();
+            skin.workshop = catalogue.iter().find(|item| item.name.to_lowercase() == name).map(|item| item.id.clone());
+        }
+    }
+
     /// The last one stays. The skin that is on stays on, unless it is the one removed.
     pub fn remove_skin(&mut self, i: usize) {
         if self.skins.len() < 2 {
@@ -694,6 +720,7 @@ mod tests {
             author: String::new(),
             favorites: Vec::new(),
             owned_skins: BTreeMap::from([("abc123".into(), "deadbeef".into())]),
+            workshop_linked: true,
             ai_api: AiApiConfig::default(),
             auto_update: true,
         };
@@ -701,6 +728,22 @@ mod tests {
         assert!(!path.with_extension(format!("{}.tmp", std::process::id())).exists());
         assert_eq!(load_checked::<Config>(&path).unwrap(), cfg);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Everybody's first skin has the name of a skin in the Workshop, which then looked installed.
+    #[test]
+    fn a_skin_of_the_same_name_is_not_the_workshops() {
+        let item = |id: &str, name: &str| -> WorkshopSkin {
+            serde_json::from_value(serde_json::json!({ "id": id, "name": name, "author": "a", "preview_url": "", "download_url": "" })).unwrap()
+        };
+        let catalogue = [item("1", "Мой скин"), item("2", "Neon"), item("3", "Rain")];
+        let mut cfg: Config = serde_json::from_str(r#"{"skins":[{"name":"Мой скин"},{"name":"neon"}]}"#).unwrap();
+        cfg.link_workshop(&catalogue);
+        assert_eq!((cfg.workshop_copy("1"), cfg.workshop_copy("2")), (None, Some(1)));
+        // one made later is the user's own, whatever its name
+        cfg.skins.push(Skin::new("Rain"));
+        cfg.link_workshop(&catalogue);
+        assert_eq!(cfg.workshop_copy("3"), None);
     }
 
     #[test]

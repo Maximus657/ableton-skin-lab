@@ -177,10 +177,15 @@ impl Scene {
             .collect()
     }
 
-    /// Parameters of the final step: the panel background colour of the frame, and how much the
-    /// pictures give way around Live's text.
-    pub fn combine_params(&self, key: [u8; 3]) -> Params {
+    /// Parameters of the final step: the panel background colour of the frame, how much the
+    /// pictures give way around Live's text, and where the arrangement with its grid is.
+    pub fn combine_params(&self, key: [u8; 3], lanes: Option<[f32; 4]>) -> Params {
         let k = key.map(|v| v as f32 / 255.0);
-        Params { key: [k[0], k[1], k[2], 0.0], misc: [self.readable.clamp(0.0, 1.0), 0.0, 0.0, 1.0], ..Default::default() }
+        Params {
+            key: [k[0], k[1], k[2], 0.0],
+            misc: [self.readable.clamp(0.0, 1.0), 0.0, 0.0, 1.0],
+            place: lanes.unwrap_or_default(),
+            ..Default::default()
+        }
     }
 }

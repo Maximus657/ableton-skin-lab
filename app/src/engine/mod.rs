@@ -898,12 +898,13 @@ impl Engine {
         let (Some(a), Some(key)) = (&self.live, self.frame_key()) else { return Ok(()) };
         let origin = (a.bounds.left, a.bounds.top);
         let zones = self.zones;
-        let draws = self.scene.draws(self.gpu.ui_size, key, |id| {
+        let rect = |id: &str| {
             zones.and_then(|z| z.get(id)).map(|r| {
                 [(r.left - origin.0) as f32, (r.top - origin.1) as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32]
             })
-        });
-        let p = self.scene.combine_params(key);
+        };
+        let draws = self.scene.draws(self.gpu.ui_size, key, rect);
+        let p = self.scene.combine_params(key, rect("lanes"));
         self.gpu.render(&draws, &p)
     }
 

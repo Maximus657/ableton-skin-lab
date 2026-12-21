@@ -59,10 +59,9 @@ impl Preview {
     pub fn render(&mut self, scale: f32) -> Result<image::RgbaImage, String> {
         let snap = self.snap.as_ref().ok_or(t("нет снимка Live", "no snapshot of Live"))?;
         let zones = &snap.zones;
-        let draws = self.scene.draws((snap.size[0], snap.size[1]), snap.key, |id| {
-            zones.get(id).map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32])
-        });
-        let p = self.scene.combine_params(snap.key);
+        let rect = |id: &str| zones.get(id).map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32]);
+        let draws = self.scene.draws((snap.size[0], snap.size[1]), snap.key, rect);
+        let p = self.scene.combine_params(snap.key, rect("lanes"));
         let (w, h, px) = self.gpu.preview(&draws, &p, scale).map_err(|e| e.to_string())?;
         image::RgbaImage::from_raw(w, h, px).ok_or_else(|| t("пустой кадр", "empty frame").into())
     }
@@ -308,5 +307,54 @@ mod tests {
             let ours = line(&t.text);
             assert!(ours >= 0.9 * stock, "hue {hue}: a bar line darkens the rows by {ours:.1}, Live's own by {stock:.1}");
         }
+    }
+
+    /// The arrangement's grid got lost on the dark parts of a picture.
+    #[test]
+    fn the_grid_shows_over_a_picture_of_any_lightness() {
+        const STEP: u32 = 24; // from one grid line to the next
+        const BLOCK: u32 = 3 * STEP; // one lightness of the picture: a bar, a beat and a finer line
+        const H: u32 = 24;
+        let greys: Vec<u8> = (0..=16).map(|i| (i * 16).min(255) as u8).collect();
+        let (w, h) = (greys.len() as u32 * BLOCK, H);
+        let path = std::env::temp_dir().join(format!("skinlab-test-grid-{}.png", std::process::id()));
+        image::RgbaImage::from_fn(w, h, |x, _| {
+            let v = greys[(x / BLOCK) as usize];
+            image::Rgba([v, v, v, 255])
+        })
+        .save(&path)
+        .unwrap();
+        let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let mut pv = Preview::new().unwrap();
+        for (hue, tint, depth) in [(0.0, 0.0, 0.0), (303.0, 0.0264, 0.0), (200.0, 0.06, 0.5)] {
+            let colors = Colors { hue, tint, depth, ..Colors::default() };
+            let t = theme::build(STOCK, &colors);
+            let key = t.key.map(|v| v as f32);
+            let (ink, alpha) = entry(&t.text, "GridLineBase");
+            // Live's own pixel: a bar, a beat and a finer line at 1, 2/3 and 1/3 of the alpha
+            let line = |n: u32| {
+                let a = alpha * [1.0, 2.0 / 3.0, 1.0 / 3.0][(n % 3) as usize];
+                [0, 1, 2].map(|i| (key[i] * (1.0 - a) + ink[i] * a).round())
+            };
+            let at = |x: u32| if x % STEP == STEP / 2 { line(x / STEP) } else { key };
+            let px: Vec<u8> = (0..w * h).flat_map(|i| at(i % w).map(|v| v as u8).into_iter().rev().chain([255])).collect();
+            let zones = BTreeMap::from([("lanes".to_string(), [0, 0, w as i32, h as i32])]);
+            let snap = Snapshot { size: [w, h], key: t.key, theme_ok: true, colors: Some(colors.clone()), zones };
+            let layer = Layer { picture: path.to_string_lossy().into_owned(), zone: "lanes".into(), brightness: 1.0, soft: 0.0, ..Layer::default() };
+            pv.set_skin(&Skin { colors, layers: vec![layer], readable: 0.0, ..Skin::default() });
+            pv.set_frame(snap, &px).unwrap();
+            let out = pv.render(1.0).unwrap();
+            let shown = |x: u32| luma([0, 1, 2].map(|i| out.get_pixel(x, H / 2).0[i] as f32));
+            for x in (STEP / 2..w).step_by(STEP as usize) {
+                let on_panel = luma(key) - luma(at(x));
+                let on_picture = (shown(x) - shown(x + 5)).abs();
+                assert!(
+                    on_picture >= 0.5 * on_panel,
+                    "hue {hue} depth {depth}, picture {}: a line differs by {on_picture:.1}, on the plain panel by {on_panel:.1}",
+                    greys[(x / BLOCK) as usize]
+                );
+            }
+        }
+        let _ = std::fs::remove_file(path);
     }
 }

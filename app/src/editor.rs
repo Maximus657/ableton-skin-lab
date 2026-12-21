@@ -321,7 +321,8 @@ enum WsMsg {
     Preview(String, Option<DecodedWsPreview>),
     Installed(String, Result<Skin, String>),
     Liked(String, Result<u64, String>),
-    Uploaded(Result<(String, String), String>),
+    /// the name of the published skin in the editor, and the Workshop's id and owner token for it
+    Uploaded(String, Result<(String, String), String>),
     Edited(String, Result<(String, String, String), String>),
     Deleted(String, Result<(), String>),
     Reported(Result<(), String>),
@@ -1980,6 +1981,7 @@ impl Editor {
     fn copy_skin(&mut self) {
         let mut s = self.skin().clone();
         s.name = self.unique_name(&format!("{} {}", s.name, t("(копия)", "(copy)")));
+        s.workshop = None;
         self.cfg.skins.insert(self.cfg.active + 1, s);
         self.cfg.active += 1;
         self.sel = None;
@@ -2376,7 +2378,7 @@ impl Editor {
         self.cfg.author = author.clone();
 
         let mut skin = self.skin().clone();
-        skin.name = name.clone();
+        let local_name = std::mem::replace(&mut skin.name, name.clone());
         let wanted = skin.wanted();
         let colors: Vec<[u8; 3]> = if !wanted.palette.is_empty() {
             wanted.palette.iter().take(7).map(|(rgb, _)| *rgb).collect()
@@ -2393,7 +2395,7 @@ impl Editor {
                 let pkg = package::export_bytes(&skin, Some(&preview_jpeg))?;
                 workshop::upload_skin(&name, &author, &description, &tags, &colors, &pkg, &preview_jpeg)
             })();
-            let _ = tx.send(WsMsg::Uploaded(res));
+            let _ = tx.send(WsMsg::Uploaded(local_name, res));
             ctx.request_repaint();
         });
     }
@@ -2518,10 +2520,20 @@ impl Editor {
         });
     }
 
-    /// The editor's own copy of a Workshop skin (they share the name, as in the shelf).
+    /// The editor's own copy of a Workshop skin.
     fn local_skin(&self, s: &WorkshopSkin) -> Option<usize> {
-        let name = s.name.to_lowercase();
-        self.cfg.skins.iter().position(|own| own.name.to_lowercase() == name)
+        self.cfg.workshop_copy(&s.id)
+    }
+
+    /// `name` was published as the Workshop skin `id`.
+    fn published(&mut self, name: &str, id: String, owner_token: String) {
+        if id.is_empty() || owner_token.is_empty() {
+            return;
+        }
+        if let Some(own) = self.cfg.skins.iter_mut().find(|s| s.name == name) {
+            own.workshop = Some(id.clone());
+        }
+        self.cfg.owned_skins.insert(id, owner_token);
     }
 
     fn ws_item_matches_scope(&self, s: &WorkshopSkin) -> bool {
@@ -2572,6 +2584,7 @@ impl Editor {
                     match res {
                         Ok(items) => {
                             if self.ws.query.trim().is_empty() {
+                                self.cfg.link_workshop(&items);
                                 self.ws.catalogue = items.clone();
                                 self.ws.approved_count = Some(items.len() as u64);
                             } else if self.ws.catalogue.is_empty() {
@@ -2601,10 +2614,11 @@ impl Editor {
                     self.ws.installing = None;
                     match res {
                         Ok(mut skin) => {
-                            // the name is how the Workshop knows later that it is here
+                            // the author may have renamed it since the file was made
                             if let Some(item) = self.ws.items.iter().chain(&self.ws.catalogue).find(|s| s.id == id) {
                                 skin.name = item.name.clone();
                             }
+                            skin.workshop = Some(id);
                             let name = self.install_skin(skin);
                             self.ws.open = false;
                             self.toast(format!("{} «{name}»", t("Установлен скин из Мастерской:", "Installed skin from Workshop:")));
@@ -2618,11 +2632,9 @@ impl Editor {
                     }
                 }
                 WsMsg::Liked(_, Err(_)) => {}
-                WsMsg::Uploaded(res) => match res {
+                WsMsg::Uploaded(name, res) => match res {
                     Ok((id, owner_token)) => {
-                        if !id.is_empty() && !owner_token.is_empty() {
-                            self.cfg.owned_skins.insert(id, owner_token);
-                        }
+                        self.published(&name, id, owner_token);
                         self.ws.share = None;
                         self.toast(t(
                             "Скин отправлен на проверку модератору — появится в Мастерской после одобрения!",
@@ -5145,7 +5157,7 @@ impl Editor {
                     .ensure_fresh_preview(ctx)
                     .ok_or((503, "preview renderer is not ready yet".into()))?;
                 let mut skin = self.skin().clone();
-                skin.name = final_name.clone();
+                let local_name = std::mem::replace(&mut skin.name, final_name.clone());
                 let wanted = skin.wanted();
                 let colors: Vec<[u8; 3]> = if !wanted.palette.is_empty() {
                     wanted.palette.iter().take(7).map(|(rgb, _)| *rgb).collect()
@@ -5154,19 +5166,18 @@ impl Editor {
                 };
                 Ok(ApiPayload::PreparedShare(Box::new(ai_api::PreparedShare {
                     name: final_name,
+                    local_name,
                     author: final_author,
                     skin,
                     colors,
                     preview_img,
                 })))
             }
-            ApiCommand::FinishWorkshopShare { skin_id, owner_token, author, skin_name } => {
+            ApiCommand::FinishWorkshopShare { skin_id, owner_token, author, skin_name, local_name } => {
                 if !author.is_empty() {
                     self.cfg.author = author;
                 }
-                if !skin_id.is_empty() && !owner_token.is_empty() {
-                    self.cfg.owned_skins.insert(skin_id, owner_token);
-                }
+                self.published(&local_name, skin_id, owner_token);
                 if self.ws.share.as_ref().is_some_and(|d| !d.submitting) {
                     self.ws.share = None;
                 }
@@ -5177,7 +5188,8 @@ impl Editor {
                 ));
                 Ok(ApiPayload::Json(json!({ "ok": true })))
             }
-            ApiCommand::InstallWorkshopSkin { workshop_id, skin } => {
+            ApiCommand::InstallWorkshopSkin { workshop_id, mut skin } => {
+                skin.workshop = workshop_id.clone();
                 let installed_name = self.install_skin(skin);
                 self.save_if_changed(ctx, true);
                 self.toast(format!("{} «{installed_name}»", t("Установлен скин", "Installed skin")));

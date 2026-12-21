@@ -58,6 +58,8 @@ pub struct ColorsPatch {
 #[derive(Debug)]
 pub struct PreparedShare {
     pub name: String,
+    /// what the skin is called in the editor
+    pub local_name: String,
     pub author: String,
     pub skin: Skin,
     pub colors: Vec<[u8; 3]>,
@@ -80,7 +82,7 @@ pub enum ApiCommand {
     GetPreviewPng,
     GetWorkshopMeta,
     PrepareWorkshopShare { name: Option<String>, author: Option<String>, skin_index: Option<usize> },
-    FinishWorkshopShare { skin_id: String, owner_token: String, author: String, skin_name: String },
+    FinishWorkshopShare { skin_id: String, owner_token: String, author: String, skin_name: String, local_name: String },
     InstallWorkshopSkin { workshop_id: Option<String>, skin: Skin },
     GetOwnedWorkshopToken { skin_id: String },
     FinishWorkshopEdit { skin_id: String, name: String, description: String, tags: String },
@@ -1042,6 +1044,7 @@ fn workshop_share_flow(
             owner_token,
             author: prep.author.clone(),
             skin_name: prep.name.clone(),
+            local_name: prep.local_name.clone(),
         },
     )?;
 

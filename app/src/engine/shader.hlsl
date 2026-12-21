@@ -7,7 +7,8 @@
 // ps_combine takes the captured Live window `ui`: wherever a pixel is (close to) the theme's
 // background key colour, the stack shows there, carrying over the pixel's small difference from
 // the key (grid lines, bar tiles, antialiased text edges) so those stay visible. Everything else is
-// fully transparent, so the real Live window shows through. Right around Live's text the pictures
+// fully transparent, so the real Live window shows through. Live's grid lines are dark; where the
+// picture is dark too they come out light instead. Right around Live's text the pictures
 // give way to the plain panel colour, so the text stays readable. Output is premultiplied for
 // DirectComposition, or (preview) opaque: what the screen will show.
 
@@ -21,7 +22,8 @@ cbuffer Params : register(b0) {
     float4 misc;         // final step: how much the pictures give way around Live's text (0..1);
                          // 1 = a whole-window background (fades by the panels' backdrop);
                          // final step: 1 = preview, frame pixels per output pixel
-    float4 place;        // where the picture is drawn: x, y, w, h in frame pixels
+    float4 place;        // where the picture is drawn: x, y, w, h in frame pixels;
+                         // final step: the arrangement panel, where the grid is
     float4 look;         // brightness (ink: strength), blur px, opacity, ink mode (0/1)
     float4 ink;          // ink colour rgb, soft edge (share of the picture)
     float4 picinfo;      // picture width, height (texels), mip levels, edge smear px (0: nothing around it)
@@ -153,11 +155,43 @@ float near_text(int2 q) {
     return n;
 }
 
+// Whether Live draws a grid line through pixel q of the arrangement: thin, straight, darker than the
+// panel or lane on both sides of it. `ground` is the colour beside it.
+bool grid_line(int2 q, float3 u, out float3 ground) {
+    float tile = 0.1 * max(key.r, max(key.g, key.b)) + 1.5 / 255;  // a bar line has a darker bar on one side
+    ground = 0;
+    if (any(q < place.xy) || any(q >= place.xy + place.zw))
+        return false;
+    [unroll] for (int k = 0; k < 2; k++) {
+        int2 across = k == 0 ? int2(2, 0) : int2(0, 2);
+        int2 along = k == 0 ? int2(0, 6) : int2(6, 0);
+        float3 a = ui.Load(int3(q - across, 0)).rgb;
+        float3 b = ui.Load(int3(q + across, 0)).rgb;
+        float3 darker = min(a, b) - u;
+        if (dot(darker, LUMA) > 1.5 / 255 && all(darker > -1.5 / 255) && all(abs(a - b) <= tile)) {
+            float3 before = ui.Load(int3(q - along, 0)).rgb;
+            float3 after = ui.Load(int3(q + along, 0)).rgb;
+            if (all(abs(before - u) <= 1.5 / 255) || all(abs(after - u) <= 1.5 / 255)) {
+                ground = max(a, b);
+                return dot(ground - key.rgb, LUMA) < 0.1;  // not a gap in Live's text
+            }
+        }
+    }
+    return false;
+}
+
 float4 overlay(int2 q, float3 u) {
     float4 s = stack.Load(int3(q, 0));
+    if (s.a <= 0)
+        return float4(0, 0, 0, 0);
     float3 d = u - key.rgb;
     float a = s.a * cover(d);
-    if (a <= 0)
+    float3 ground;
+    // a line belongs to what it is drawn on: over a lane that shows no picture it shows none either
+    float line_on_panel = grid_line(q, u, ground) ? cover(ground - key.rgb) : -1;
+    if (line_on_panel >= 0)
+        a *= line_on_panel;
+    if (a <= 0 && line_on_panel <= 0)
         return float4(0, 0, 0, 0);
     float3 c = s.rgb / s.a;
     if (misc.x > 0) {
@@ -165,7 +199,17 @@ float4 overlay(int2 q, float3 u) {
         // lighter than that), so light text stays readable on a light picture
         c = lerp(c, min(c, key.rgb), near_text(q) * misc.x);
     }
-    return float4(saturate(c + d) * a, a);
+    float4 o = float4(saturate(c + d) * a, a);
+    if (line_on_panel > 0) {
+        // Live's dark line gets lost on a dark part of the picture: there it is as much lighter than
+        // the picture as Live makes it darker than the panel
+        float3 around = lerp(ground, saturate(c + ground - key.rgb), s.a * line_on_panel);
+        float3 depth = ground - u;
+        float3 shown = o.rgb + u * (1 - o.a);
+        if (dot(around - shown, LUMA) < 0.6 * dot(depth, LUMA))
+            return float4(max(saturate(around + depth), shown), 1);
+    }
+    return o;
 }
 
 float4 ps_combine(VSOut i) : SV_Target {

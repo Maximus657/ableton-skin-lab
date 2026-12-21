@@ -93,6 +93,7 @@ pub fn export_bytes(skin: &Skin, preview_jpeg: Option<&[u8]>) -> Result<Vec<u8>,
     let mut packaged = skin.clone();
     packaged.colors = skin.wanted().clone();
     packaged.draft = None;
+    packaged.workshop = None;
 
     let mut path_map: HashMap<String, String> = HashMap::new();
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -250,6 +251,7 @@ where
 
     let mut skin = manifest.skin;
     skin.draft = None;
+    skin.workshop = None;
     skin.readable = skin.readable.clamp(0.0, 1.0);
     if skin.name.trim().is_empty() {
         skin.name = t("Импортированный скин", "Imported skin").to_string();
