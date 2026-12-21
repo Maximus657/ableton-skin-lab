@@ -647,7 +647,11 @@ pub enum Icon {
     Close,
     Sliders,
     ChevronDown,
-    ChevronRight,
+    ChevronUp,
+    Folder,
+    Gear,
+    Dots,
+    Eye { off: bool },
 }
 
 #[inline]
@@ -824,10 +828,47 @@ fn icon_geometry(icon: Icon) -> (PolyList, PolyList) {
             vec![vec![[6.2, 9.2], [12.0, 15.0], [17.8, 9.2]]],
             Vec::new(),
         ),
-        Icon::ChevronRight => (
-            vec![vec![[9.2, 6.2], [15.0, 12.0], [9.2, 17.8]]],
+        Icon::ChevronUp => (
+            vec![vec![[6.2, 14.8], [12.0, 9.0], [17.8, 14.8]]],
             Vec::new(),
         ),
+        Icon::Folder => (
+            vec![vec![[3.0, 19.0], [3.0, 5.0], [9.0, 5.0], [11.6, 8.2], [21.0, 8.2], [21.0, 19.0], [3.0, 19.0]]],
+            Vec::new(),
+        ),
+        Icon::Gear => {
+            let mut hub = Vec::new();
+            push_arc(&mut hub, 12.0, 12.0, 3.2, 0.0, std::f32::consts::TAU, 20);
+            let mut rim = Vec::new();
+            for tooth in 0..8 {
+                let mid = tooth as f32 * std::f32::consts::FRAC_PI_4;
+                for (r, a) in [(7.2, -0.25), (9.9, -0.16), (9.9, 0.16), (7.2, 0.25)] {
+                    rim.push([12.0 + (mid + a).cos() * r, 12.0 + (mid + a).sin() * r]);
+                }
+            }
+            rim.push(rim[0]);
+            (vec![hub, rim], Vec::new())
+        }
+        Icon::Dots => {
+            let dot = |x: f32| {
+                let mut d = Vec::new();
+                push_arc(&mut d, x, 12.0, 1.9, 0.0, std::f32::consts::TAU, 16);
+                d
+            };
+            (Vec::new(), vec![dot(5.0), dot(12.0), dot(19.0)])
+        }
+        Icon::Eye { off } => {
+            let mut lids = vec![[2.0, 12.0]];
+            push_cubic(&mut lids, [2.0, 12.0], [6.0, 4.4], [18.0, 4.4], [22.0, 12.0], 16);
+            push_cubic(&mut lids, [22.0, 12.0], [18.0, 19.6], [6.0, 19.6], [2.0, 12.0], 16);
+            let mut iris = Vec::new();
+            push_arc(&mut iris, 12.0, 12.0, 2.9, 0.0, std::f32::consts::TAU, 20);
+            let mut lines = vec![lids, iris];
+            if off {
+                lines.push(vec![[4.0, 20.0], [20.0, 4.0]]);
+            }
+            (lines, Vec::new())
+        }
         Icon::Sparkle => {
             let mut poly = Vec::new();
             let tips = [[12.0, 2.2], [21.8, 12.0], [12.0, 21.8], [2.2, 12.0]];

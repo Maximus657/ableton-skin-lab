@@ -11,6 +11,8 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub struct Scene {
+    /// pictures no larger than a card needs
+    pub small: bool,
     pub built: Option<Built>,
     colors: Option<Colors>,
     pub layers: Vec<Layer>,
@@ -21,10 +23,12 @@ pub struct Scene {
     pub failed: HashSet<String>,
 }
 
-fn load_pic(gpu: &Gpu, path: &str) -> Result<Pic, String> {
+fn load_pic(gpu: &Gpu, path: &str, small: bool) -> Result<Pic, String> {
     let img = theme::open_image(Path::new(path))?;
     // the shader blurs through mip levels, so 4K is plenty even for a 5K window
-    let img = if img.width().max(img.height()) > 4096 {
+    let img = if small && img.width().max(img.height()) > 1024 {
+        img.thumbnail(1024, 1024)
+    } else if img.width().max(img.height()) > 4096 {
         img.resize(4096, 4096, image::imageops::FilterType::Triangle)
     } else {
         img
@@ -120,7 +124,7 @@ impl Scene {
                 continue;
             }
             let t0 = Instant::now();
-            match load_pic(gpu, &path) {
+            match load_pic(gpu, &path, self.small) {
                 Ok(p) => {
                     log!("picture {}x{} in {} ms: {path}", p.w, p.h, t0.elapsed().as_millis());
                     self.pics.insert(path, p);

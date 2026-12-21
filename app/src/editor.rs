@@ -16,7 +16,7 @@ use crate::{live, log, package, theme};
 use eframe::egui::{
     self, pos2, vec2, Align, Color32, ColorImage, CornerRadius, CursorIcon, Event, FontData, FontDefinitions,
     FontFamily, FontId, Id, Key, LayerId, Layout, Margin, Modifiers, MouseWheelUnit, Pos2, Rect, RichText, Sense,
-    Stroke, StrokeKind, TextStyle, TextureHandle, TextureOptions, UiBuilder,
+    Stroke, StrokeKind, TextStyle, TextureHandle, TextureOptions, UiBuilder, Vec2,
 };
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
@@ -158,16 +158,6 @@ fn setup_style(ctx: &egui::Context) {
     }
     prop.insert(0, "jost-medium".into());
 
-    // the "italic" family is used for small secondary captions: regular weight, no serif
-    let mut italic_chain: Vec<String> = vec!["jost".into()];
-    if has_segoe {
-        italic_chain.push("segoe".into());
-    }
-    if has_sym {
-        italic_chain.push("segoe-symbol".into());
-    }
-    fonts.families.insert(FontFamily::Name("italic".into()), italic_chain);
-
     let mono = fonts.families.entry(FontFamily::Monospace).or_default();
     if has_sym {
         mono.insert(0, "segoe-symbol".into());
@@ -202,10 +192,6 @@ fn setup_style(ctx: &egui::Context) {
     });
 }
 
-fn italic_font(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("italic".into()))
-}
-
 fn mono_font(size: f32) -> FontId {
     FontId::monospace(size)
 }
@@ -225,7 +211,6 @@ struct Frame {
     uploaded: Option<u64>,
     /// the version asked of the repainting thread
     asked: Option<u64>,
-    taken: Option<SystemTime>,
 }
 
 /// A frame to repaint into the skin's theme, on the worker thread.
@@ -255,8 +240,9 @@ enum Drag {
 
 enum Dialog {
     New(String),
-    Rename(String),
-    Delete,
+    /// which of the user's skins, and its new name
+    Rename(usize, String),
+    Delete(usize),
 }
 
 enum Act {
@@ -265,7 +251,6 @@ enum Act {
     Swap(usize, usize),
     Hide(usize),
     Replace(usize),
-    ColorsFrom(usize),
     Duplicate(usize),
 }
 
@@ -605,6 +590,15 @@ struct Editor {
     shelf_tab: ShelfTab,
     shelf_query: String,
     shelf_sort: workshop::Sort,
+    /// heights of what is in the side panel and of the bar under it, as of the last frame
+    side_h: [f32; 2],
+    /// the rarely needed settings of a picture are shown
+    layer_more: bool,
+    /// pictures of whole skins, by what they show; `None` until drawn
+    cards: HashMap<u64, Option<TextureHandle>>,
+    cards_due: usize,
+    card_jobs: Sender<CardJob>,
+    card_done: Receiver<(u64, Option<image::RgbaImage>)>,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -623,6 +617,38 @@ fn retheme_worker(rx: Receiver<Job>, tx: Sender<Done>, ctx: egui::Context) {
             return;
         }
         ctx.request_repaint();
+    }
+}
+
+/// A skin to draw for its card on the shelf.
+struct CardJob {
+    key: u64,
+    skin: Skin,
+    snap: Snapshot,
+    px: Arc<Vec<u8>>,
+    from: Option<Colors>,
+}
+
+/// Draws whole skins small, with a renderer of its own so that the window never waits for it.
+/// The renderer goes once there is nothing to draw: it holds hundreds of megabytes.
+fn card_worker(rx: Receiver<CardJob>, tx: Sender<(u64, Option<image::RgbaImage>)>, ctx: egui::Context) {
+    while let Ok(first) = rx.recv() {
+        let mut pv = Preview::new();
+        let mut next = Some(first);
+        while let Some(job) = next {
+            let img = match &mut pv {
+                Ok(pv) => pv.card(&job.skin, &job.snap, &job.px, job.from.as_ref()),
+                Err(e) => Err(e.clone()),
+            };
+            if let Err(e) = &img {
+                log!("card of «{}»: {e}", job.skin.name);
+            }
+            if tx.send((job.key, img.ok())).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+            next = rx.recv_timeout(Duration::from_millis(300)).ok();
+        }
     }
 }
 
@@ -763,270 +789,252 @@ fn paint_skin_card_preview(
     fitted
 }
 
-/// Paints a crisp miniature Ableton Live preview for a local skin using its exact OKLCH theme colours
-/// and attached layer thumbnails mapped into their real Live panel zones (`browser`, `lanes`, `tracks`, `device`).
-fn paint_mini_ableton_skin(
-    ui: &egui::Ui,
-    card_rect: Rect,
-    radius: u8,
-    wanted: &Colors,
-    layers: &[(String, TextureHandle, f32, f32)],
-) {
-    let sp = Pal::of(wanted);
-    let painter = ui.painter();
-    let cr = CornerRadius::same(radius);
-    let base_bg = sp.deep;
-    painter.rect_filled(card_rect, cr, base_bg);
-
-    let w = card_rect.width();
-    let h = card_rect.height();
-    let top_h = (h * 0.10).max(8.0);
-    let dev_h = (h * 0.17).max(14.0);
-    let br_w = (w * 0.18).max(24.0);
-    let tr_w = (w * 0.15).max(22.0);
-    let mid_top = card_rect.top() + top_h;
-    let mid_bot = (card_rect.bottom() - dev_h).max(mid_top + 12.0);
-    let br_r = Rect::from_min_max(pos2(card_rect.left(), mid_top), pos2(card_rect.left() + br_w, mid_bot));
-    let tr_r = Rect::from_min_max(pos2(card_rect.right() - tr_w, mid_top), pos2(card_rect.right(), mid_bot));
-    let ln_r = Rect::from_min_max(pos2(br_r.right(), mid_top), pos2(tr_r.left(), mid_bot));
-    let dv_r = Rect::from_min_max(pos2(card_rect.left(), mid_bot), card_rect.max);
-    let sd_r = Rect::from_min_max(pos2(card_rect.left(), mid_bot - (mid_bot - mid_top) * 0.34), pos2(br_r.right(), mid_bot));
-
-    // Subtle panel shading matching Ableton Live's anatomy
-    painter.rect_filled(
-        Rect::from_min_max(card_rect.min, pos2(card_rect.right(), mid_top)),
-        CornerRadius { nw: radius, ne: radius, sw: 0, se: 0 },
-        sp.top,
-    );
-    painter.rect_filled(br_r, 0.0, sp.side);
-    painter.rect_filled(ln_r, 0.0, sp.row);
-    painter.rect_filled(tr_r, 0.0, sp.side);
-    painter.rect_filled(dv_r, CornerRadius { nw: 0, ne: 0, sw: radius, se: radius }, sp.window);
-
-    // Paint each layer thumbnail directly into its corresponding Ableton panel rect
-    for (zone, tex, opacity, brightness) in layers {
-        let target = match zone.as_str() {
-            "browser" => br_r,
-            "lanes" => ln_r,
-            "tracks" => tr_r,
-            "device" => dv_r,
-            "side" => sd_r,
-            _ => card_rect,
-        };
-        if target.width() < 2.0 || target.height() < 2.0 {
-            continue;
-        }
-        let uv = cover_uv(tex.size(), target);
-        let b = (brightness.clamp(0.18, 1.0) * 255.0).round() as u8;
-        let a = (opacity.clamp(0.10, 1.0) * 255.0).round() as u8;
-        let tint = Color32::from_rgba_unmultiplied(b, b, b, a);
-        let layer_cr = if zone == "window" || !matches!(zone.as_str(), "browser" | "lanes" | "tracks" | "device" | "side") {
-            cr
-        } else if zone == "device" {
-            CornerRadius { nw: 0, ne: 0, sw: radius, se: radius }
-        } else {
-            CornerRadius::ZERO
-        };
-        painter.add(egui::Shape::Rect(
-            egui::epaint::RectShape::filled(target, layer_cr, tint).with_texture(tex.id(), uv),
-        ));
-    }
-
-    // Subtle Ableton Arrangement vertical beat grid (keeps artwork clean without blocky fake clips)
-    let grid_col = Color32::from_white_alpha(12);
-    let cols_n = 8;
-    for i in 1..cols_n {
-        let gx = ln_r.left() + ln_r.width() * (i as f32 / cols_n as f32);
-        painter.line_segment([pos2(gx, ln_r.top()), pos2(gx, ln_r.bottom())], Stroke::new(1.0, grid_col));
-    }
-
-    // Subtle panel divider seams
-    let seam = Color32::from_black_alpha(115);
-    painter.line_segment([pos2(card_rect.left(), mid_top), pos2(card_rect.right(), mid_top)], Stroke::new(1.0, seam));
-    painter.line_segment([pos2(card_rect.left(), mid_bot), pos2(card_rect.right(), mid_bot)], Stroke::new(1.0, seam));
-    painter.line_segment([pos2(br_r.right(), mid_top), pos2(br_r.right(), mid_bot)], Stroke::new(1.0, seam));
-    painter.line_segment([pos2(tr_r.left(), mid_top), pos2(tr_r.left(), mid_bot)], Stroke::new(1.0, seam));
-}
-
-/// Hardware-style pill toggle switch (`label` on left, sleek rounded pill on right).
-/// Uses a single exact allocation so it renders identically in both left-to-right and right-to-left rows.
-fn pill_toggle(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
+/// Label and switch in one row, `width` wide.
+fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, width: f32) -> egui::Response {
     let p = pal();
     let col = if *value { p.text } else { p.weak };
     let galley = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.5), col);
-    let pill_w = 32.0;
-    let pill_h = 18.0;
-    let gap = 7.0;
-    let total_w = galley.size().x + gap + pill_w;
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(total_w, 22.0), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
+    let pill = vec2(32.0, 18.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width.max(galley.size().x + 7.0 + pill.x), 26.0), Sense::click());
+    let mut resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if resp.clicked() {
         *value = !*value;
         resp.mark_changed();
     }
-    let text_pos = pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
-    ui.painter().galley(text_pos, galley, col);
-    let pill_r = Rect::from_min_size(pos2(rect.right() - pill_w, rect.center().y - pill_h * 0.5), vec2(pill_w, pill_h));
-    let r = pill_h * 0.5;
-    let bg = if *value { Color32::from_rgb(38, 39, 48) } else { p.deep };
-    let border = if resp.hovered() {
-        Color32::from_white_alpha(120)
-    } else if *value {
-        Color32::from_white_alpha(78)
-    } else {
-        p.line
+    ui.painter().galley(pos2(rect.left(), rect.center().y - galley.size().y * 0.5), galley, col);
+    let pr = Rect::from_min_size(pos2(rect.right() - pill.x, rect.center().y - pill.y * 0.5), pill);
+    let r = pill.y * 0.5;
+    let line = match (resp.hovered(), *value) {
+        (true, _) => Color32::from_white_alpha(120),
+        (_, true) => Color32::from_white_alpha(78),
+        _ => p.line,
     };
-    ui.painter().rect_filled(pill_r, r, bg);
-    ui.painter().rect_stroke(pill_r, r, Stroke::new(1.0, border), StrokeKind::Inside);
-    let knob_x = if *value { pill_r.right() - r } else { pill_r.left() + r };
-    let knob_col = if *value { Color32::from_rgb(246, 246, 250) } else { Color32::from_rgb(104, 104, 118) };
-    ui.painter().circle_filled(pos2(knob_x, pill_r.center().y), r - 3.5, knob_col);
+    let fill = if *value { jewel_accent(p.accent) } else { p.deep };
+    ui.painter().rect(pr, r, fill, Stroke::new(1.0, line), StrokeKind::Inside);
+    let (x, knob) = if *value { (pr.right() - r, Color32::from_rgb(246, 246, 250)) } else { (pr.left() + r, Color32::from_rgb(104, 104, 118)) };
+    ui.painter().circle_filled(pos2(x, pr.center().y), r - 3.5, knob);
     resp
 }
 
-/// Swiss numbered section header (`01  Pictures` + optional Georgia Italic subtitle).
-fn swiss_section(ui: &mut egui::Ui, num: &str, title: &str, italic_sub: Option<&str>) {
-    let p = pal();
+fn pill_toggle(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
+    toggle(ui, value, label, 0.0)
+}
+
+/// The same with the label at the left edge and the switch at the right one.
+fn toggle_row(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
+    let w = ui.available_width();
+    toggle(ui, value, label, w)
+}
+
+/// The heading of a part of the side panel, with what belongs to it at the right.
+fn section(ui: &mut egui::Ui, title: &str, right: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.label(RichText::new(num).font(mono_font(13.0)).color(p.weak));
-        ui.label(RichText::new(title).size(15.0).strong().color(p.title));
+        ui.label(RichText::new(title).size(16.0).strong().color(pal().title));
+        ui.with_layout(Layout::right_to_left(Align::Center), right);
     });
-    if let Some(sub) = italic_sub {
-        ui.horizontal(|ui| {
-            ui.add_space(24.0);
-            ui.label(RichText::new(sub).font(italic_font(12.0)).color(p.weak));
-        });
-    }
-    ui.add_space(7.0);
+    ui.add_space(4.0);
 }
 
-fn swiss_divider(ui: &mut egui::Ui) {
-    ui.add_space(10.0);
+fn divider(ui: &mut egui::Ui) {
+    ui.add_space(12.0);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().line_segment([pos2(r.left(), r.center().y), pos2(r.right(), r.center().y)], Stroke::new(1.0, pal().line));
-    ui.add_space(10.0);
+    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0, pal().line));
+    ui.add_space(12.0);
 }
 
-/// Precision thin-track hardware slider matching the Prism Studio aesthetic:
-/// left label + bright numeric readout, right thin 2.5px track (or rainbow spectrum for Hue)
-/// with a crisp dark-centered white-ring circular thumb.
-fn prism_slider(
-    ui: &mut egui::Ui,
-    id_salt: &str,
-    label: &str,
-    value_text: String,
-    val: &mut f32,
-    range: RangeInclusive<f32>,
-    rainbow: bool,
-) -> bool {
+/// One of a few, side by side: (name, tip).
+fn segmented(ui: &mut egui::Ui, id: &str, items: &[(&str, &str)], active: usize, width: f32) -> Option<usize> {
+    let p = pal();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+    ui.painter().rect(rect, 9.0, p.deep, Stroke::new(1.0, p.line), StrokeKind::Inside);
+    let step = rect.width() / items.len() as f32;
+    let mut picked = None;
+    for (i, (name, tip)) in items.iter().enumerate() {
+        let r = Rect::from_min_size(rect.min + vec2(step * i as f32, 0.0), vec2(step, rect.height()));
+        let mut resp = ui.interact(r, Id::new((id, i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let on = i == active;
+        if on || resp.hovered() {
+            ui.painter().rect_filled(r.shrink(3.0), 7.0, veil(if on { 46 } else { 18 }));
+        }
+        let col = if on { Color32::WHITE } else { p.weak };
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, *name, FontId::proportional(12.5), col);
+        if !tip.is_empty() {
+            resp = resp.on_hover_text(*tip);
+        }
+        if resp.clicked() && !on {
+            picked = Some(i);
+        }
+    }
+    picked
+}
+
+/// A menu that `button` opens under itself, its `corner` at the same corner of the button.
+/// `stay`: clicks inside do not close it.
+fn drop_menu(ui: &egui::Ui, id: Id, button: &egui::Response, corner: egui::Align2, width: f32, stay: bool, add: impl FnOnce(&mut egui::Ui)) {
+    if button.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    if !ui.memory(|m| m.is_popup_open(id)) {
+        return;
+    }
+    let x = if corner.x() == Align::Max { button.rect.right() } else { button.rect.left() };
+    let area = egui::Area::new(id)
+        .kind(egui::UiKind::Popup)
+        .order(egui::Order::Foreground)
+        .pivot(corner)
+        .fixed_pos(pos2(x, button.rect.bottom() + 6.0))
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).corner_radius(12.0).inner_margin(Margin::same(8)).show(ui, |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                add(ui);
+            });
+        });
+    let away = if stay { area.response.clicked_elsewhere() } else { ui.input(|i| i.pointer.any_click()) };
+    if !button.clicked() && (away || ui.input(|i| i.key_pressed(Key::Escape))) {
+        ui.memory_mut(|m| m.close_popup());
+    }
+}
+
+fn menu_row(ui: &mut egui::Ui, icon: Option<Icon>, label: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 8.0, veil(24));
+    }
+    let fg = Color32::from_white_alpha(if resp.hovered() { 255 } else { 215 });
+    let mut x = rect.left() + 10.0;
+    if let Some(icon) = icon {
+        glass::paint_icon(ui.ctx(), ui.painter(), Rect::from_center_size(pos2(x + 7.0, rect.center().y), vec2(14.0, 14.0)), icon, fg);
+        x += 25.0;
+    }
+    ui.painter().text(pos2(x, rect.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.5), fg);
+    resp
+}
+
+/// A search field on glass. The second value: its cross was pressed.
+fn search_box(ui: &mut egui::Ui, bd: Option<&glass::Backdrop>, size: Vec2, query: &mut String, hint: &str) -> (egui::Response, bool) {
+    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+    glass::paint_surface(ui, bd, r, Glass::navbar());
+    let ir = Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(14.0, 14.0));
+    glass::paint_icon(ui.ctx(), ui.painter(), ir, Icon::Search, Color32::from_white_alpha(180));
+    let inner = Rect::from_min_max(pos2(r.left() + 30.0, r.top() + 3.0), pos2(r.right() - 10.0, r.bottom() - 3.0));
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
+    ui.spacing_mut().item_spacing.x = 2.0;
+    let cross = if query.is_empty() { 0.0 } else { 20.0 };
+    let edit = ui.add(egui::TextEdit::singleline(query).frame(false).hint_text(hint).desired_width((inner.width() - cross).max(60.0)));
+    let mut cleared = false;
+    if !query.is_empty() {
+        let (cr, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t("Очистить поиск", "Clear search"));
+        let col = if resp.hovered() { Color32::WHITE } else { pal().weak };
+        glass::paint_icon(ui.ctx(), ui.painter(), cr.shrink(3.0), Icon::Close, col);
+        if resp.clicked() {
+            query.clear();
+            cleared = true;
+        }
+    }
+    (edit, cleared)
+}
+
+/// A slider in three columns: label, track, value.
+fn prism_slider(ui: &mut egui::Ui, label: &str, value_text: String, val: &mut f32, range: RangeInclusive<f32>, rainbow: bool) -> bool {
+    const LABEL_W: f32 = 104.0;
+    const VALUE_W: f32 = 46.0;
     let p = pal();
     let (lo, hi) = (*range.start(), *range.end());
     let span = (hi - lo).max(1e-6);
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let total_w = ui.available_width();
-        let label_w = (total_w * 0.42).clamp(112.0, 152.0);
-        ui.allocate_ui_with_layout(vec2(label_w, 24.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(RichText::new(label).size(12.5).color(p.weak));
-            ui.label(RichText::new(value_text).size(12.5).strong().color(p.strong));
-        });
-        let track_w = (ui.available_width()).max(72.0);
-        let (rect, resp) = ui.allocate_exact_size(vec2(track_w, 24.0), Sense::click_and_drag());
-        let id = ui.make_persistent_id(("psl", id_salt));
-        let _ = id;
-        if resp.hovered() || resp.dragged() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let cy = row.center().y;
+    let font = FontId::proportional(12.5);
+    let on = ui.is_enabled();
+    ui.painter().text(pos2(row.left(), cy), egui::Align2::LEFT_CENTER, label, font.clone(), if on { p.text } else { p.weak });
+    ui.painter().text(pos2(row.right(), cy), egui::Align2::RIGHT_CENTER, value_text, font, p.weak);
+    let track = Rect::from_min_max(pos2(row.left() + LABEL_W, row.top()), pos2((row.right() - VALUE_W).max(row.left() + LABEL_W + 40.0), row.bottom()));
+    let resp = ui.interact(track, ui.make_persistent_id(("slider", label)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+    let (x0, x1) = (track.left() + 7.0, track.right() - 7.0);
+    if let Some(at) = resp.interact_pointer_pos().filter(|_| resp.clicked() || resp.dragged()) {
+        let next = lo + ((at.x - x0) / (x1 - x0)).clamp(0.0, 1.0) * span;
+        if (next - *val).abs() > 1e-4 {
+            *val = next;
+            changed = true;
         }
-        let pad = 7.0;
-        let x0 = rect.left() + pad;
-        let x1 = (rect.right() - pad).max(x0 + 1.0);
-        if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
-            let px = resp.interact_pointer_pos().unwrap().x;
-            let t = ((px - x0) / (x1 - x0)).clamp(0.0, 1.0);
-            let next = lo + t * span;
-            if (next - *val).abs() > 1e-4 {
-                *val = next;
-                changed = true;
-            }
-        }
-        let t = ((*val - lo) / span).clamp(0.0, 1.0);
-        let knob_x = x0 + t * (x1 - x0);
-        let cy = rect.center().y;
-        let track_h = if rainbow { 3.0 } else { 2.0 };
-        let full_track = Rect::from_min_max(pos2(x0, cy - track_h * 0.5), pos2(x1, cy + track_h * 0.5));
-        if rainbow {
-            const STOPS: [Color32; 7] = [
-                Color32::from_rgb(255, 68, 68),
-                Color32::from_rgb(255, 200, 56),
-                Color32::from_rgb(76, 224, 112),
-                Color32::from_rgb(56, 214, 240),
-                Color32::from_rgb(66, 118, 255),
-                Color32::from_rgb(198, 86, 255),
-                Color32::from_rgb(255, 68, 128),
-            ];
-            strip(ui.painter(), full_track, &STOPS);
-        } else {
-            ui.painter().rect_filled(full_track, 1.0, Color32::from_rgb(46, 46, 58));
-            let active_track = Rect::from_min_max(pos2(x0, cy - track_h * 0.5), pos2(knob_x, cy + track_h * 0.5));
-            ui.painter().rect_filled(active_track, 1.0, Color32::from_rgb(218, 218, 230));
-        }
-        let hot = resp.hovered() || resp.dragged();
-        let rad = if hot { 6.6 } else { 5.8 };
-        ui.painter().circle_filled(pos2(knob_x, cy), rad, Color32::from_rgb(14, 14, 19));
-        let ring = if rainbow {
-            let [r, g, b] = theme::lch(0.76, 0.16, (*val as f64).to_radians());
-            if hot { Color32::WHITE } else { Color32::from_rgb(r, g, b) }
-        } else if hot {
-            Color32::WHITE
-        } else {
-            Color32::from_rgb(228, 228, 238)
-        };
-        ui.painter().circle_stroke(pos2(knob_x, cy), rad, Stroke::new(1.8, ring));
-    });
+    }
+    let knob_x = x0 + ((*val - lo) / span).clamp(0.0, 1.0) * (x1 - x0);
+    let line = |a: f32, b: f32, h: f32| Rect::from_min_max(pos2(a, cy - h * 0.5), pos2(b, cy + h * 0.5));
+    if rainbow {
+        const STOPS: [Color32; 7] = [
+            Color32::from_rgb(255, 68, 68),
+            Color32::from_rgb(255, 200, 56),
+            Color32::from_rgb(76, 224, 112),
+            Color32::from_rgb(56, 214, 240),
+            Color32::from_rgb(66, 118, 255),
+            Color32::from_rgb(198, 86, 255),
+            Color32::from_rgb(255, 68, 128),
+        ];
+        strip(ui.painter(), line(x0, x1, 3.0), &STOPS);
+    } else {
+        ui.painter().rect_filled(line(x0, x1, 2.0), 1.0, Color32::from_rgb(46, 46, 58));
+        ui.painter().rect_filled(line(x0, knob_x, 2.0), 1.0, Color32::from_rgb(218, 218, 230));
+    }
+    let hot = resp.hovered() || resp.dragged();
+    let radius = if hot { 6.6 } else { 5.8 };
+    ui.painter().circle_filled(pos2(knob_x, cy), radius, Color32::from_rgb(14, 14, 19));
+    let ring = if hot {
+        Color32::WHITE
+    } else if rainbow {
+        let [r, g, b] = theme::lch(0.76, 0.16, (*val as f64).to_radians());
+        Color32::from_rgb(r, g, b)
+    } else {
+        Color32::from_rgb(228, 228, 238)
+    };
+    ui.painter().circle_stroke(pos2(knob_x, cy), radius, Stroke::new(1.8, ring));
     changed
 }
 
-/// Prism-style joined 6-block colour strip (`Void · Deep · Accent 1 · Ice · Accent 2 · Paper`)
-/// reflecting the skin's live theme colours.
-fn prism_palette_strip(ui: &mut egui::Ui, c: &Colors) {
-    let p = pal();
-    let [dr, dg, db] = theme::lch(0.19 * (1.0 - 0.3 * c.depth.clamp(0.0, 1.0) as f64), (c.tint as f64).max(0.025), (c.hue as f64).to_radians());
-    let (_, c1, h1) = theme::to_lch(c.accent1);
-    let [ir, ig, ib] = theme::lch(0.88, (c1 * 0.42).min(0.075), h1);
-    let stops: [(&str, Color32); 6] = [
-        ("Void", Color32::from_rgb(9, 9, 12)),
-        (t("Фон", "Deep"), Color32::from_rgb(dr, dg, db)),
-        (t("Акцент 1", "Accent 1"), Color32::from_rgb(c.accent1[0], c.accent1[1], c.accent1[2])),
-        (t("Свет", "Ice"), Color32::from_rgb(ir, ig, ib)),
-        (t("Акцент 2", "Accent 2"), Color32::from_rgb(c.accent2[0], c.accent2[1], c.accent2[2])),
-        (t("Бумага", "Paper"), Color32::from_rgb(243, 242, 238)),
-    ];
-    let w = ui.available_width();
-    let (bar, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-    let n = stops.len();
-    for (i, (label, col)) in stops.iter().enumerate() {
-        let x0 = (bar.left() + bar.width() * i as f32 / n as f32).round();
-        let x1 = (bar.left() + bar.width() * (i + 1) as f32 / n as f32).round();
-        let seg = Rect::from_min_max(pos2(x0, bar.top()), pos2(x1, bar.bottom()));
-        let cr = CornerRadius {
-            nw: if i == 0 { 7 } else { 0 },
-            sw: if i == 0 { 7 } else { 0 },
-            ne: if i + 1 == n { 7 } else { 0 },
-            se: if i + 1 == n { 7 } else { 0 },
-        };
-        ui.painter().rect_filled(seg, cr, *col);
-        let sr = ui.interact(seg, ui.make_persistent_id(("ppal", i)), Sense::hover());
-        let _ = sr.on_hover_text(format!("{label}  #{:02x}{:02x}{:02x}", col.r(), col.g(), col.b()));
+/// A colour to pick: opens a picker, with the colours of the skin's picture on top.
+fn colour_well(ui: &mut egui::Ui, label: &str, tip: &str, rgb: &mut [u8; 3], palette: &[([u8; 3], f32)], width: f32) -> bool {
+    let before = *rgb;
+    let fill = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 38.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let rim = Color32::from_white_alpha(if resp.hovered() { 170 } else { 40 });
+    ui.painter().rect(rect, 9.0, fill, Stroke::new(1.0, rim), StrokeKind::Inside);
+    let luma = 0.2126 * rgb[0] as f32 + 0.7152 * rgb[1] as f32 + 0.0722 * rgb[2] as f32;
+    let ink = if luma > 130.0 { Color32::from_black_alpha(215) } else { Color32::from_white_alpha(235) };
+    ui.painter().text(pos2(rect.left() + 12.0, rect.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.0), ink);
+    let chevron = Rect::from_center_size(pos2(rect.right() - 17.0, rect.center().y), vec2(12.0, 12.0));
+    glass::paint_icon(ui.ctx(), ui.painter(), chevron, Icon::ChevronDown, ink);
+    let id = ui.make_persistent_id(("well", label));
+    drop_menu(ui, id, &resp, egui::Align2::LEFT_TOP, 276.0, true, |ui| {
+        ui.spacing_mut().slider_width = ui.available_width();
+        if !palette.is_empty() {
+            ui.label(RichText::new(t("Цвета картинки", "The picture's colours")).size(12.0).color(pal().weak));
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (c, _) in palette.iter().take(6) {
+                    let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let rim = Color32::from_white_alpha(if resp.hovered() { 255 } else { 44 });
+                    ui.painter().rect(r, 8.0, Color32::from_rgb(c[0], c[1], c[2]), Stroke::new(1.0, rim), StrokeKind::Inside);
+                    if resp.clicked() {
+                        *rgb = *c;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        }
+        let mut c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+        if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) {
+            *rgb = [c.r(), c.g(), c.b()];
+        }
+    });
+    if !tip.is_empty() {
+        resp.on_hover_text(tip);
     }
-    ui.painter().rect_stroke(bar, 7.0, Stroke::new(1.0, Color32::from_white_alpha(28)), StrokeKind::Inside);
-    ui.add_space(4.0);
-    let legend = stops.iter().map(|(l, _)| *l).collect::<Vec<_>>().join("  ·  ");
-    ui.label(RichText::new(legend).size(11.0).color(p.weak));
+    *rgb != before
 }
 
 /// Primary button in Accent 1 (`+ Add picture`, etc.).
@@ -1042,24 +1050,6 @@ fn primary(text: &str, height: f32) -> impl egui::Widget + '_ {
         );
         if r.hovered() {
             ui.painter().rect_stroke(r.rect, 7.0, Stroke::new(1.2, Color32::from_white_alpha(170)), StrokeKind::Inside);
-        }
-        r
-    }
-}
-
-/// Secondary hero button in Accent 2 (`Apply to Live`).
-fn primary2(text: &str, height: f32) -> impl egui::Widget + '_ {
-    move |ui: &mut egui::Ui| {
-        let p = pal();
-        let r = ui.add(
-            egui::Button::new(RichText::new(text).strong().color(p.on_fill2))
-                .fill(p.fill2)
-                .stroke(Stroke::NONE)
-                .corner_radius(7.0)
-                .min_size(vec2(0.0, height)),
-        );
-        if r.hovered() {
-            ui.painter().rect_stroke(r.rect, 7.0, Stroke::new(1.2, Color32::from_white_alpha(180)), StrokeKind::Inside);
         }
         r
     }
@@ -1096,28 +1086,6 @@ fn strip(painter: &egui::Painter, r: Rect, stops: &[Color32]) {
 
 fn paint_rounded_image(ui: &egui::Ui, rect: Rect, tex: &TextureHandle, uv: Rect, radius: CornerRadius) {
     egui::Image::new((tex.id(), rect.size())).uv(uv).corner_radius(radius).paint_at(ui, rect);
-}
-
-/// Seamless joined horizontal color-palette ribbon with rounded outer ends.
-fn paint_color_ribbon(painter: &egui::Painter, rect: Rect, colors: &[[u8; 3]]) {
-    let n = colors.len().min(6);
-    if n == 0 {
-        return;
-    }
-    let rad = (rect.height() * 0.5).round().clamp(3.0, 6.0) as u8;
-    for (i, rgb) in colors.iter().take(n).enumerate() {
-        let x0 = rect.left() + rect.width() * i as f32 / n as f32;
-        let x1 = rect.left() + rect.width() * (i + 1) as f32 / n as f32;
-        let seg = Rect::from_min_max(pos2(x0, rect.top()), pos2(x1, rect.bottom()));
-        let cr = match (i == 0, i + 1 == n) {
-            (true, true) => CornerRadius::same(rad),
-            (true, false) => CornerRadius { nw: rad, sw: rad, ne: 0, se: 0 },
-            (false, true) => CornerRadius { nw: 0, sw: 0, ne: rad, se: rad },
-            (false, false) => CornerRadius::ZERO,
-        };
-        painter.rect_filled(seg, cr, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-    }
-    painter.rect_stroke(rect, CornerRadius::same(rad), Stroke::new(1.0, Color32::from_white_alpha(36)), StrokeKind::Inside);
 }
 
 #[derive(Default)]
@@ -1353,9 +1321,9 @@ fn round_button(
     tip: &str,
     active: bool,
     style: impl FnOnce(bool) -> Glass,
-) -> bool {
+) -> egui::Response {
     let col = Color32::from_white_alpha(if active { 255 } else { 110 });
-    glass::capsule_button(ui, bd, Some((icon, col)), "", 13.0, col, 36.0, 36.0, active, style).on_hover_text(tip).clicked()
+    glass::capsule_button(ui, bd, Some((icon, col)), "", 13.0, col, 36.0, 36.0, active, style).on_hover_text(tip)
 }
 
 /// A faint even lift of a dark surface (`from_white_alpha` is far brighter on black).
@@ -1423,18 +1391,25 @@ fn icon(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, tip: &str) -> egui
     ui.add(egui::Button::new(text).frame(false).min_size(vec2(24.0, 24.0))).on_hover_text(tip)
 }
 
-fn zone_combo(ui: &mut egui::Ui, id: &str, zone: &mut String) -> bool {
-    let mut changed = false;
-    let w = (ui.available_width() - 6.0).clamp(116.0, 190.0);
+fn zone_combo(ui: &mut egui::Ui, id: &str, zone: &mut String) {
+    let w = ui.available_width() - 2.0;
     egui::ComboBox::from_id_salt(id).selected_text(config::zone_name(zone)).width(w).show_ui(ui, |ui| {
         for z in ZONES {
-            if ui.selectable_label(zone.as_str() == z, config::zone_name(z)).clicked() && zone.as_str() != z {
-                *zone = z.to_string();
-                changed = true;
-            }
+            ui.selectable_value(zone, z.to_string(), config::zone_name(z));
         }
     });
-    changed
+}
+
+const SHELF_HEAD: f32 = 54.0;
+const SHELF_GAP: f32 = 12.0;
+
+/// How many cards go side by side on a shelf this wide, and their size.
+fn shelf_grid(width: f32) -> (usize, Vec2) {
+    // the scroll bar takes the margin at the right
+    let w = width - 24.0;
+    let cols = ((w + SHELF_GAP) / 290.0).floor().clamp(2.0, 6.0);
+    let cell = ((w - SHELF_GAP * (cols - 1.0)) / cols).floor();
+    (cols as usize, vec2(cell, (cell / 2.4).round()))
 }
 
 fn pill(painter: &egui::Painter, at: Pos2, text: &str) {
@@ -1469,6 +1444,10 @@ impl Editor {
         let (update_tx, update_rx) = channel();
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || retheme_worker(job_rx, done_tx, ctx));
+        let (card_jobs, card_rx) = channel();
+        let (card_tx, card_done) = channel();
+        let ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || card_worker(card_rx, card_tx, ctx));
         let brand_rgba = crate::icon::rgba(64);
         let brand_icon = cc.egui_ctx.load_texture(
             "brand_icon",
@@ -1530,6 +1509,12 @@ impl Editor {
             shelf_tab: ShelfTab::Workshop,
             shelf_query: String::new(),
             shelf_sort: workshop::Sort::New,
+            side_h: [0.0; 2],
+            layer_more: false,
+            cards: HashMap::new(),
+            cards_due: 0,
+            card_jobs,
+            card_done,
         };
         if e.cfg.skins.len() > 1 {
             e.shelf_tab = ShelfTab::Mine;
@@ -1655,7 +1640,6 @@ impl Editor {
             gen: self.gens,
             uploaded: None,
             asked: None,
-            taken: if stand_in { None } else { self.snap_mtime },
         });
     }
 
@@ -1710,6 +1694,16 @@ impl Editor {
             let snap = Snapshot { key: d.key, ..f.snap.clone() };
             if pv.set_frame(snap, &d.px).is_ok() {
                 f.uploaded = Some(d.sig);
+            }
+        }
+    }
+
+    fn receive_cards(&mut self, ctx: &egui::Context) {
+        while let Ok((key, img)) = self.card_done.try_recv() {
+            self.cards_due -= 1;
+            if let Some(img) = img {
+                let ci = ColorImage::from_rgba_premultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                self.cards.insert(key, Some(ctx.load_texture("card", ci, TextureOptions::LINEAR)));
             }
         }
     }
@@ -1902,11 +1896,6 @@ impl Editor {
                         }
                         Err(e) => self.toast(e),
                     }
-                }
-            }
-            Act::ColorsFrom(i) => {
-                if let Some(p) = self.skin().layers.get(i).map(|l| l.picture.clone()) {
-                    self.colors_from(&p);
                 }
             }
             Act::Duplicate(i) => self.duplicate_layer(i),
@@ -2788,6 +2777,7 @@ impl Editor {
         }
     }
 
+    /// What belongs to the program and not to a skin: tabs, the skin switch, settings.
     fn top_bar(&mut self, ctx: &egui::Context) {
         let p = pal();
         let blur_tex = self.screen_blur_tex(ctx);
@@ -2795,7 +2785,7 @@ impl Editor {
         let top_h_id = Id::new("top_bar_glass_h");
         let prev_h = ctx.data(|d| d.get_temp::<f32>(top_h_id)).unwrap_or(50.0);
         let screen = ctx.screen_rect();
-        // Paint frosted Liquid Glass header slab onto the background layer BEFORE TopBottomPanel so widgets render on top
+        // the glass goes to the background layer before the panel, so that the widgets are on top
         glass::paint_frosted_panel(
             &ctx.layer_painter(LayerId::background()),
             blur_tex,
@@ -2805,252 +2795,54 @@ impl Editor {
             0,
         );
         let bar = egui::TopBottomPanel::top("top")
-            .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(18, 9)))
+            .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(22, 9)))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     let (mr, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
                     ui.painter().image(self.brand_icon.id(), mr, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
                     ui.label(RichText::new(APP_NAME).size(16.0).strong().color(p.title));
+                    ui.add_space(8.0);
+                    let tabs = [t("Редактор", "Editor"), t("Мастерская", "Workshop")]
+                        .map(|label| NavTab { label, icon: None, active_tint: None, hover_tip: None });
+                    let instant = self.shot.is_some();
+                    match glass::sliding_navbar(ui, Id::new("top_nav_dock"), bd.as_ref(), &tabs, usize::from(self.ws.open), 34.0, 13.0, instant) {
+                        Some(0) => self.ws.open = false,
+                        Some(_) => self.open_workshop(ctx),
+                        None => {}
+                    }
                     if matches!(self.update, Upd::Downloading | Upd::Restarting) {
-                        ui.add_space(2.0);
                         ui.spinner();
-                        let label = if self.update == Upd::Downloading {
-                            t("Обновляюсь…", "Updating…")
-                        } else {
-                            t("Перезапускаю…", "Restarting…")
-                        };
+                        let label = if self.update == Upd::Downloading { t("Обновляюсь…", "Updating…") } else { t("Перезапускаю…", "Restarting…") };
                         ui.label(RichText::new(label).small().color(p.accent2));
                     } else if let Some(r) = &self.release {
                         let text = format!("{} {}", t("Обновление", "Update"), r.version);
-                        let tip = t("Вышла новая версия Ableton Skin Lab", "A new version of Ableton Skin Lab is out");
-                        let acc = jewel_accent(p.accent);
-                        if glass::capsule_button(
-                            ui,
-                            bd.as_ref(),
-                            Some((Icon::Upload, Color32::WHITE)),
-                            &text,
-                            12.0,
-                            Color32::WHITE,
-                            27.0,
-                            0.0,
-                            true,
-                            |h| Glass::tinted_button(acc, 0.50, h),
-                        )
-                        .on_hover_text(tip)
-                        .clicked()
+                        let tint = jewel_accent(p.accent);
+                        let icon = Some((Icon::Download, Color32::WHITE));
+                        if glass::capsule_button(ui, bd.as_ref(), icon, &text, 12.0, Color32::WHITE, 28.0, 0.0, true, |h| Glass::tinted_button(tint, 0.50, h))
+                            .on_hover_text(t("Вышла новая версия Ableton Skin Lab", "A new version of Ableton Skin Lab is out"))
+                            .clicked()
                         {
                             self.update_open = true;
                         }
                     }
-                    ui.add_space(8.0);
-                    // Spring-gliding `<lg-navbar>` capsule switcher: Editor | Workshop
-                    let ed_text = t("Редактор", "Editor");
-                    let ws_active = self.ws.open;
-                    let ws_label = match self.ws.approved_count {
-                        Some(n) if n > 0 && !ws_active => format!("{} · {n}", t("Мастерская", "Workshop")),
-                        _ => t("Мастерская", "Workshop").to_string(),
-                    };
-                    let top_tabs = [
-                        NavTab { label: ed_text, icon: None, active_tint: None, hover_tip: None },
-                        NavTab {
-                            label: &ws_label,
-                            icon: None,
-                            active_tint: None,
-                            hover_tip: Some(t("Скачать чужие скины или поделиться своим", "Browse community skins or share yours")),
-                        },
-                    ];
-                    if let Some(clicked_tab) = glass::sliding_navbar(
-                        ui,
-                        Id::new("top_nav_dock"),
-                        bd.as_ref(),
-                        &top_tabs,
-                        usize::from(ws_active),
-                        34.0,
-                        13.0,
-                        self.shot.is_some(),
-                    ) {
-                        if clicked_tab == 0 {
-                            self.ws.open = false;
-                        } else {
-                            self.open_workshop(ctx);
-                        }
-                    }
-
-                    if !self.ws.open {
-                        ui.add_space(4.0);
-                        // Sleek active-skin pill in top bar (skin switching now lives in the visual bottom shelf)
-                        let active_name = self.skin().name.clone();
-                        let display_name = if active_name.chars().count() > 26 {
-                            let cut: String = active_name.chars().take(25).collect();
-                            format!("{cut}…")
-                        } else {
-                            active_name.clone()
-                        };
-                        if glass::capsule_button(
-                            ui,
-                            bd.as_ref(),
-                            None,
-                            &display_name,
-                            12.5,
-                            Color32::WHITE,
-                            30.0,
-                            0.0,
-                            true,
-                            |h| {
-                                let mut g = Glass::navbar();
-                                if h {
-                                    g.specular = 0.72;
-                                    g.tone = glass::Tone::Indicator(0.10);
-                                }
-                                g
-                            },
-                        )
-                        .on_hover_text(t("Переименовать текущий скин", "Rename active skin"))
-                        .clicked()
-                        {
-                            self.dialog = Some(Dialog::Rename(active_name));
-                            self.focus_dialog = true;
-                        }
-                        if glass::capsule_button(
-                            ui,
-                            bd.as_ref(),
-                            Some((Icon::Plus, Color32::WHITE)),
-                            t("Новый", "New"),
-                            12.5,
-                            Color32::WHITE,
-                            30.0,
-                            0.0,
-                            true,
-                            |h| {
-                                let mut g = Glass::navbar();
-                                if h {
-                                    g.specular = 0.72;
-                                    g.tone = glass::Tone::Indicator(0.10);
-                                }
-                                g
-                            },
-                        )
-                        .on_hover_text(t("Пустой скин", "An empty skin"))
-                        .clicked()
-                        {
-                            self.dialog = Some(Dialog::New(String::new()));
-                            self.focus_dialog = true;
-                        }
-                        let mut do_copy = false;
-                        let mut do_rename = false;
-                        let mut do_delete = false;
-                        let mut do_share = false;
-                        let mut do_export = false;
-                        let mut do_import = false;
-                        let can_delete = self.cfg.skins.len() > 1;
-                        ui.scope(|ui| {
-                            let st = ui.style_mut();
-                            st.spacing.interact_size.y = 30.0;
-                            for w in [
-                                &mut st.visuals.widgets.inactive,
-                                &mut st.visuals.widgets.hovered,
-                                &mut st.visuals.widgets.active,
-                                &mut st.visuals.widgets.open,
-                            ] {
-                                w.corner_radius = CornerRadius::same(15);
-                            }
-                            ui.menu_button(" ⋯ ", |ui| {
-                                if ui.button(t("Копия скина", "Duplicate skin")).clicked() {
-                                    do_copy = true;
-                                    ui.close_menu();
-                                }
-                                if ui.button(t("Переименовать…", "Rename…")).clicked() {
-                                    do_rename = true;
-                                    ui.close_menu();
-                                }
-                                if ui.add_enabled(can_delete, egui::Button::new(t("Удалить скин…", "Delete skin…"))).clicked() {
-                                    do_delete = true;
-                                    ui.close_menu();
-                                }
-                                ui.separator();
-                                if ui.button(t("⬆ Поделиться в Мастерской…", "⬆ Share to Workshop…")).clicked() {
-                                    do_share = true;
-                                    ui.close_menu();
-                                }
-                                if ui.button(t("Экспорт .skinlab…", "Export .skinlab…")).clicked() {
-                                    do_export = true;
-                                    ui.close_menu();
-                                }
-                                if ui.button(t("Импорт .skinlab…", "Import .skinlab…")).clicked() {
-                                    do_import = true;
-                                    ui.close_menu();
-                                }
-                            })
-                            .response
-                            .on_hover_text(t("Действия со скином, экспорт и публикация", "Skin actions, export and sharing"));
-                        });
-                        if do_copy {
-                            self.copy_skin();
-                        }
-                        if do_rename {
-                            self.dialog = Some(Dialog::Rename(self.skin().name.clone()));
-                            self.focus_dialog = true;
-                        }
-                        if do_delete {
-                            self.dialog = Some(Dialog::Delete);
-                        }
-                        if do_share {
-                            self.open_share();
-                        }
-                        if do_export {
-                            self.export_current_skin();
-                        }
-                        if do_import {
-                            self.import_skin_dialog();
-                        }
-                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        // Minimalist editorial RU / EN switcher
-                        let en = lang::english();
-                        let en_btn = ui
-                            .add(
-                                egui::Label::new(RichText::new("EN").size(12.0).strong().color(if en { Color32::WHITE } else { p.weak }))
-                                    .sense(Sense::click()),
-                            )
-                            .on_hover_text(t("Язык интерфейса", "Interface language"));
-                        if en_btn.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        if en_btn.clicked() && !en {
-                            self.cfg.lang = "en".into();
-                            lang::set("en");
-                        }
-                        ui.label(RichText::new("/").size(12.0).color(p.line));
-                        let ru_btn = ui
-                            .add(
-                                egui::Label::new(RichText::new("RU").size(12.0).strong().color(if !en { Color32::WHITE } else { p.weak }))
-                                    .sense(Sense::click()),
-                            )
-                            .on_hover_text(t("Язык интерфейса", "Interface language"));
-                        if ru_btn.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        if ru_btn.clicked() && en {
-                            self.cfg.lang = "ru".into();
-                            lang::set("ru");
-                        }
-
-                        ui.add_space(8.0);
-                        // Liquid Glass live status capsule
-                        let (dot_col, status_txt, fg_col) = if self.live_open {
-                            (Color32::from_rgb(104, 224, 146), t("LIVE ОТКРЫТ", "LIVE OPEN"), p.strong)
+                        ui.spacing_mut().item_spacing.x = 16.0;
+                        self.settings_menu(ui, bd.as_ref());
+                        pill_toggle(ui, &mut self.cfg.enabled, t("Скин в Live", "Skin in Live"))
+                            .on_hover_text(t("Выключи — и Live вернётся к своей обычной теме", "Turn it off and Live goes back to its usual theme"));
+                        let (dot, text) = if self.live_open {
+                            (Color32::from_rgb(104, 224, 146), t("Live открыт", "Live is open"))
                         } else {
-                            (Color32::from_rgb(112, 112, 128), t("LIVE ЗАКРЫТ", "LIVE OFF"), p.weak)
+                            (Color32::from_rgb(112, 112, 128), t("Live закрыт", "Live is closed"))
                         };
-                        let sg = ui.painter().layout_no_wrap(status_txt.to_string(), mono_font(11.0), fg_col);
-                        let pill_w = 12.0 + 7.0 + 6.0 + sg.size().x + 12.0;
-                        let (sr, _) = ui.allocate_exact_size(vec2(pill_w, 26.0), Sense::hover());
-                        glass::paint_surface(ui, bd.as_ref(), sr, Glass::clear_button(false));
-                        ui.painter().circle_filled(pos2(sr.left() + 14.5, sr.center().y), 3.2, dot_col);
-                        ui.painter().galley(pos2(sr.left() + 24.0, sr.center().y - sg.size().y * 0.5), sg, fg_col);
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            ui.label(RichText::new(text).size(12.5).color(p.weak));
+                            let (r, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 3.5, dot);
+                        });
                         if !self.engine_on
                             && ui
                                 .add(hairline_btn(t("Запустить фон", "Start engine"), 26.0))
@@ -3060,22 +2852,9 @@ impl Editor {
                             config::start_engine();
                             self.next_status = Instant::now() + Duration::from_millis(1500);
                         }
-                        ui.add_space(10.0);
-                        let mut auto = self.autostart;
-                        if pill_toggle(ui, &mut auto, t("Автозапуск", "Autostart"))
-                            .on_hover_text(t("Запускать вместе с Windows", "Start with Windows"))
-                            .changed()
-                        {
-                            config::set_autostart(auto);
-                            self.autostart = config::autostart();
-                        }
-                        ui.add_space(8.0);
-                        pill_toggle(ui, &mut self.cfg.enabled, t("Скин", "Skin on"))
-                            .on_hover_text(t("Выключи — и Live вернётся к своей обычной теме", "Turn it off and Live goes back to its usual theme"));
                     });
                 });
             });
-        // Remember exact measured header height for the background Liquid Glass slab
         let h = bar.response.rect.height();
         if (h - prev_h).abs() > 0.5 {
             ctx.data_mut(|d| d.insert_temp(top_h_id, h));
@@ -3083,106 +2862,139 @@ impl Editor {
         }
     }
 
+    fn settings_menu(&mut self, ui: &mut egui::Ui, bd: Option<&glass::Backdrop>) {
+        let button = round_button(ui, bd, Icon::Gear, t("Настройки", "Settings"), true, Glass::clear_button);
+        let (mut check, mut ai) = (false, false);
+        drop_menu(ui, Id::new("settings"), &button, egui::Align2::RIGHT_TOP, 250.0, true, |ui| {
+            let now = usize::from(lang::english());
+            if let Some(i) = segmented(ui, "lang", &[("Русский", ""), ("English", "")], now, ui.available_width()) {
+                let lang = ["ru", "en"][i];
+                self.cfg.lang = lang.into();
+                lang::set(lang);
+            }
+            ui.add_space(8.0);
+            egui::Frame::NONE.inner_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
+                let mut auto = self.autostart;
+                if toggle_row(ui, &mut auto, t("Запускать вместе с Windows", "Start with Windows")).changed() {
+                    config::set_autostart(auto);
+                    self.autostart = config::autostart();
+                }
+                let auto_update = toggle_row(ui, &mut self.cfg.auto_update, t("Обновлять автоматически", "Update automatically"));
+                if auto_update.changed() && self.cfg.auto_update {
+                    self.auto_update_attempted = false;
+                    self.update_error = None;
+                    check = self.release.is_none() && !update::in_build_dir();
+                    if check {
+                        self.check_update(false, ui.ctx());
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            let label = if self.update == Upd::Checking(true) { t("Проверяю…", "Checking…") } else { t("Проверить обновления", "Check for updates") };
+            if menu_row(ui, Some(Icon::Refresh), label).clicked() {
+                self.check_update(true, ui.ctx());
+            }
+            let on = self.ai.server.is_some() || (self.shot.is_some() && self.cfg.ai_api.enabled);
+            let row = menu_row(ui, Some(Icon::Sparkle), t("Доступ для нейросети (AI API)", "Access for AI agents (AI API)"));
+            if on {
+                ui.painter().circle_filled(pos2(row.rect.right() - 12.0, row.rect.center().y), 3.5, Color32::from_rgb(52, 199, 89));
+            }
+            ai = row.clicked();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(RichText::new(format!("{} {}", t("Версия", "Version"), update::VERSION)).size(12.0).color(pal().weak));
+                ui.label(RichText::new("·").size(12.0).color(pal().weak));
+                ui.hyperlink_to(RichText::new("blueberry").size(12.0), AUTHOR_URL).on_hover_text(AUTHOR_URL);
+            });
+        });
+        if ai {
+            ui.memory_mut(|m| m.close_popup());
+            self.open_ai_modal();
+        }
+    }
+
     fn side_panel(&mut self, ctx: &egui::Context) {
         let blur_tex = self.screen_blur_tex(ctx);
         egui::SidePanel::right("side")
             .resizable(true)
-            .default_width(378.0)
-            .width_range(336.0..=490.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::TRANSPARENT)
-                    .inner_margin(Margin { left: 0, right: 16, top: 14, bottom: 14 }),
-            )
+            .show_separator_line(false)
+            .default_width(372.0)
+            .width_range(340.0..=490.0)
+            .frame(egui::Frame::new().inner_margin(Margin { left: 0, right: 22, top: 14, bottom: 14 }))
             .show(ctx, |ui| {
-                // Floating frosted Liquid Glass inspector card over the blurred animated backdrop
-                let card_rect = ui.available_rect_before_wrap();
-                glass::paint_frosted_panel(ui.painter(), blur_tex, card_rect, 14, 152, 118);
-                egui::Frame::NONE
-                    .inner_margin(Margin { left: 16, right: 16, top: 14, bottom: 14 })
-                    .show(ui, |ui| {
-                        ui.set_min_height(ui.available_height());
-                        egui::TopBottomPanel::bottom("apply")
-                            .frame(egui::Frame::new().inner_margin(Margin { left: 0, right: 0, top: 10, bottom: 0 }))
-                            .show_inside(ui, |ui| self.apply_bar(ui));
-                        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                            self.layers_ui(ui);
-                            if let Some(i) = self.sel {
-                                swiss_divider(ui);
-                                self.layer_ui(ui, i);
-                            }
-                            swiss_divider(ui);
-                            self.colors_ui(ui);
-                            ui.add_space(10.0);
-                        });
-                    });
+                // as tall as what is in it (measured in the last frame), never past the window
+                let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                let [content_h, bar_h] = self.side_h;
+                let card = Rect::from_min_size(area.min, vec2(area.width(), (content_h + bar_h + 28.0).min(area.height())));
+                glass::paint_frosted_panel(ui.painter(), blur_tex, card, 15, 162, 118);
+                let inner = card.shrink2(vec2(16.0, 14.0));
+                let (top, bottom) = inner.split_top_bottom_at_y(inner.bottom() - bar_h);
+                // the scroll bar goes in the margin, not over the values
+                let top = Rect::from_min_max(top.min, top.max + vec2(12.0, 0.0));
+                let mut tu = ui.new_child(UiBuilder::new().max_rect(top).layout(Layout::top_down(Align::LEFT)));
+                let out = egui::ScrollArea::vertical().auto_shrink([false, true]).show(&mut tu, |ui| {
+                    ui.set_max_width(inner.width());
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    self.layers_ui(ui);
+                    if let Some(i) = self.sel {
+                        divider(ui);
+                        self.layer_ui(ui, i);
+                    }
+                    divider(ui);
+                    self.colors_ui(ui);
+                });
+                let mut bu = ui.new_child(UiBuilder::new().max_rect(bottom).layout(Layout::top_down(Align::LEFT)));
+                let bar_h = self.apply_bar(&mut bu);
+                let now = [out.content_size.y, bar_h];
+                if (now[0] - self.side_h[0]).abs() + (now[1] - self.side_h[1]).abs() > 0.5 {
+                    self.side_h = now;
+                    ctx.request_repaint();
+                }
             });
     }
 
     /// Live takes new interface colours only from here: a new theme brings Live to the front.
-    fn apply_bar(&mut self, ui: &mut egui::Ui) {
-        let p = pal();
-        let (sep, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().line_segment([pos2(sep.left(), sep.center().y), pos2(sep.right(), sep.center().y)], Stroke::new(1.0, p.line));
-        ui.add_space(10.0);
+    /// Nothing to apply, nothing to see. Returns its height.
+    fn apply_bar(&mut self, ui: &mut egui::Ui) -> f32 {
         let pending = self.skin().draft.is_some();
+        let problem = self.problem.clone().filter(|_| !pending && self.engine_on && self.live_open);
+        if !pending && problem.is_none() {
+            return 0.0;
+        }
+        divider(ui);
+        if let Some(e) = problem {
+            let text = format!(
+                "{}: {e}. {}",
+                t("Не получилось сменить тему в Live", "Could not switch Live's theme"),
+                t("Скоро попробую ещё раз.", "Another try is coming soon.")
+            );
+            ui.label(RichText::new(text).small().color(Color32::from_rgb(255, 140, 120)));
+            return ui.min_rect().height();
+        }
+        ui.label(RichText::new(t("Новые цвета пока только в превью", "The new colours are only in the preview so far")).size(12.0).color(pal().weak));
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let text = t("Применить в Live", "Apply to Live");
-            if pending {
-                if ui.add(primary2(text, 32.0)).clicked() {
-                    self.apply_colors();
-                }
-            } else {
-                ui.add_enabled(
-                    false,
-                    egui::Button::new(RichText::new(text).strong().color(p.weak))
-                        .fill(p.row)
-                        .stroke(Stroke::new(1.0, p.line))
-                        .corner_radius(7.0)
-                        .min_size(vec2(0.0, 32.0)),
-                );
+            let w = ui.available_width();
+            if ui.add_sized(vec2(w - 108.0, 34.0), primary(t("Применить в Live", "Apply to Live"), 34.0)).clicked() {
+                self.apply_colors();
             }
-            if pending
-                && ui
-                    .add(hairline_btn(t("Отменить", "Revert"), 32.0))
-                    .on_hover_text(t("Вернуть цвета, которые сейчас в Live", "Back to the colours Live has now"))
-                    .clicked()
+            if ui
+                .add_sized(vec2(100.0, 34.0), hairline_btn(t("Отменить", "Revert"), 34.0))
+                .on_hover_text(t("Вернуть цвета, которые сейчас в Live", "Back to the colours Live has now"))
+                .clicked()
             {
                 self.skin_mut().draft = None;
             }
         });
-        ui.add_space(4.0);
-        let note = if pending {
-            t(
-                "Новые цвета пока только в превью — нажми кнопку, чтобы перекрасить Live.",
-                "New colours are in the preview draft — apply to repaint Live.",
-            )
-        } else {
-            t("В Live сейчас эти цвета. Картинки обновляются сразу.", "Live has these colours. Pictures update live.")
-        };
-        match self.problem.as_ref().filter(|_| !pending && self.engine_on && self.live_open) {
-            Some(e) => {
-                let text = format!(
-                    "{}: {e}. {}",
-                    t("Не получилось сменить тему в Live", "Could not switch Live's theme"),
-                    t("Скоро попробую ещё раз.", "Another try is coming soon.")
-                );
-                ui.label(RichText::new(text).small().color(Color32::from_rgb(255, 140, 120)));
-            }
-            None => {
-                ui.label(RichText::new(note).size(11.0).color(p.weak));
-            }
-        }
+        ui.min_rect().height()
     }
 
     fn layers_ui(&mut self, ui: &mut egui::Ui) {
-        swiss_section(
-            ui,
-            "01",
-            t("Картинки", "Pictures"),
-            Some(t("слои и расположение", "layers & placement")),
-        );
+        section(ui, t("Картинки", "Pictures"), |_| {});
+        let p = pal();
         let rows: Vec<(String, String, &'static str, bool, bool)> = self
             .skin()
             .layers
@@ -3193,411 +3005,289 @@ impl Editor {
             })
             .collect();
         if rows.is_empty() {
-            ui.label(
-                RichText::new(t(
-                    "Пока пусто — добавь картинку кнопкой ниже, перетащи файл в окно или дважды щёлкни по панели.",
-                    "Nothing here yet — add a picture below, drop a file into the window, or double-click a panel.",
-                ))
-                .size(12.0)
-                .color(pal().weak),
-            );
+            let hint = t("Брось картинку на любую панель в превью или добавь её кнопкой.", "Drop a picture on any panel in the preview, or add one with the button.");
+            ui.label(RichText::new(hint).size(12.5).color(p.weak));
             ui.add_space(4.0);
         }
         let n = rows.len();
         let mut act = None;
-        for i in (0..n).rev() {
-            let (path, name, zone, hidden, failed) = &rows[i];
+        for (i, (path, name, zone, hidden, failed)) in rows.iter().enumerate().rev() {
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
-            let p = pal();
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            let hovered = ui.rect_contains_pointer(rect);
             let selected = self.sel == Some(i);
-            let fill = if selected {
-                p.select
-            } else if resp.hovered() {
-                p.row_hover
-            } else {
-                p.row
+            let (fill, line) = match (selected, hovered) {
+                (true, _) => (p.select, p.accent.gamma_multiply(0.85)),
+                (_, true) => (p.row_hover, Color32::from_white_alpha(46)),
+                _ => (p.row, p.line),
             };
-            let border = if selected {
-                p.accent.gamma_multiply(0.85)
-            } else if resp.hovered() {
-                Color32::from_white_alpha(46)
-            } else {
-                p.line
-            };
-            ui.painter().rect_filled(rect, 8.0, fill);
-            ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0, border), StrokeKind::Inside);
+            ui.painter().rect(rect, 9.0, fill, Stroke::new(1.0, line), StrokeKind::Inside);
             if resp.clicked() {
                 act = Some(Act::Select(i));
             }
-            let thumb = self.thumb(ui.ctx(), path);
-            let mut row = ui.new_child(UiBuilder::new().max_rect(rect.shrink2(vec2(7.0, 5.0))).layout(Layout::right_to_left(Align::Center)));
-            row.spacing_mut().item_spacing.x = 2.0;
-            if icon(&mut row, "✕", t("Убрать из скина", "Remove from the skin")).clicked() {
-                act = Some(Act::Remove(i));
+
+            let tr = Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(58.0, 40.0));
+            match self.thumb(ui.ctx(), path) {
+                Some(tex) => paint_rounded_image(ui, tr, &tex, cover_uv(tex.size(), tr), CornerRadius::same(6)),
+                None => drop(ui.painter().rect_filled(tr, 6.0, p.deep)),
             }
-            if icon(&mut row, "▼", t("Ниже", "Down")).clicked() && i > 0 {
-                act = Some(Act::Swap(i, i - 1));
+            if *hidden {
+                ui.painter().rect_filled(tr, 6.0, Color32::from_black_alpha(150));
             }
-            if icon(&mut row, "▲", t("Выше", "Up")).clicked() && i + 1 < n {
-                act = Some(Act::Swap(i, i + 1));
-            }
-            let eye = RichText::new("👁").color(if *hidden { Color32::from_gray(90) } else { p.text });
-            if icon(&mut row, eye, if *hidden { t("Показать", "Show") } else { t("Спрятать", "Hide") }).clicked() {
-                act = Some(Act::Hide(i));
-            }
-            row.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let (tr, _) = ui.allocate_exact_size(vec2(58.0, 40.0), Sense::hover());
-                match &thumb {
-                    Some(t) => {
-                        paint_rounded_image(ui, tr, t, cover_uv(t.size(), tr), CornerRadius::same(5));
-                        if *hidden {
-                            ui.painter().rect_filled(tr, 5.0, Color32::from_black_alpha(150));
-                        }
-                        ui.painter().rect_stroke(tr, 5.0, Stroke::new(1.0, Color32::from_white_alpha(24)), StrokeKind::Inside);
-                    }
-                    None => {
-                        ui.painter().rect_filled(tr, 5.0, p.deep);
-                    }
+
+            let mut x = rect.right() - 6.0;
+            let mut button = |ui: &mut egui::Ui, icon: Icon, tip: &str| {
+                x -= 26.0;
+                let r = Rect::from_min_size(pos2(x, rect.center().y - 13.0), vec2(26.0, 26.0));
+                let resp = ui.interact(r, ui.id().with(("layer", i, tip)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                let col = Color32::from_white_alpha(if resp.hovered() { 255 } else { 150 });
+                glass::paint_icon(ui.ctx(), ui.painter(), r.shrink(6.0), icon, col);
+                resp.on_hover_text(tip).clicked()
+            };
+            if hovered || selected {
+                if button(ui, Icon::Close, t("Убрать из скина", "Remove from the skin")) {
+                    act = Some(Act::Remove(i));
                 }
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    let mut title = RichText::new(name.as_str()).size(13.0).strong().color(p.strong);
-                    if *hidden {
-                        title = title.color(p.weak).strikethrough();
-                    }
-                    ui.add(egui::Label::new(title).truncate());
-                    let sub = if *failed {
-                        RichText::new(t("не открылась", "did not open")).size(11.5).color(Color32::from_rgb(255, 120, 120))
-                    } else {
-                        RichText::new(*zone).size(11.5).color(p.weak)
-                    };
-                    ui.add(egui::Label::new(sub).truncate());
-                });
-            });
-            ui.add_space(4.0);
+            }
+            if hovered || selected || *hidden {
+                let tip = if *hidden { t("Показать", "Show") } else { t("Спрятать", "Hide") };
+                if button(ui, Icon::Eye { off: *hidden }, tip) {
+                    act = Some(Act::Hide(i));
+                }
+            }
+            if (hovered || selected) && n > 1 {
+                if i > 0 && button(ui, Icon::ChevronDown, t("Под нижнюю картинку", "Below the next picture")) {
+                    act = Some(Act::Swap(i, i - 1));
+                }
+                if i + 1 < n && button(ui, Icon::ChevronUp, t("Поверх верхней картинки", "Above the previous picture")) {
+                    act = Some(Act::Swap(i, i + 1));
+                }
+            }
+
+            let text = Rect::from_min_max(pos2(tr.right() + 10.0, rect.top() + 7.0), pos2(x - 4.0, rect.bottom()));
+            let mut tu = ui.new_child(UiBuilder::new().max_rect(text).layout(Layout::top_down(Align::LEFT)));
+            tu.spacing_mut().item_spacing.y = 1.0;
+            let title = RichText::new(*zone).size(13.5).strong().color(if *hidden { p.weak } else { p.strong });
+            tu.add(egui::Label::new(title).truncate().selectable(false));
+            let sub = if *failed {
+                RichText::new(t("не открылась", "did not open")).color(Color32::from_rgb(255, 120, 120))
+            } else {
+                RichText::new(name.as_str()).color(p.weak)
+            };
+            tu.add(egui::Label::new(sub.size(11.5)).truncate().selectable(false));
         }
         if let Some(a) = act {
             self.apply(a);
         }
-        ui.add_space(6.0);
-        let avail = ui.available_width();
-        let btn_w = ((avail - 8.0) * 0.50).max(128.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let add_btn = egui::Button::new(RichText::new(t("+ Добавить картинку", "+ Add picture")).size(12.5).strong().color(pal().on_fill))
-                .fill(pal().fill)
-                .stroke(Stroke::NONE)
-                .corner_radius(7.0)
-                .min_size(vec2(btn_w, 30.0));
-            let r = ui.add(add_btn);
-            if r.hovered() {
-                ui.painter().rect_stroke(r.rect, 7.0, Stroke::new(1.2, Color32::from_white_alpha(170)), StrokeKind::Inside);
-            }
-            if r.clicked() {
-                let zone = self.zone.clone();
-                for f in pick_files() {
-                    self.add_picture(&f, &zone);
+        ui.add_space(4.0);
+        let w = ui.available_width();
+        let label = t("+ Добавить картинку", "+ Add a picture");
+        let size = vec2(w, 34.0);
+        let add = if n == 0 { ui.add_sized(size, primary(label, 34.0)) } else { ui.add_sized(size, hairline_btn(label, 34.0)) };
+        let mut into = None;
+        drop_menu(ui, Id::new("add_picture"), &add, egui::Align2::LEFT_TOP, w - 18.0, false, |ui| {
+            for zone in ZONES {
+                if menu_row(ui, None, config::zone_name(zone)).clicked() {
+                    into = Some(zone);
                 }
             }
-            zone_combo(ui, "add_zone", &mut self.zone);
         });
+        if let Some(zone) = into {
+            for f in pick_files() {
+                self.add_picture(&f, zone);
+            }
+        }
     }
 
+    /// The selected picture's own settings.
     fn layer_ui(&mut self, ui: &mut egui::Ui, i: usize) {
         if i >= self.skin().layers.len() {
             self.sel = None;
             return;
         }
-        swiss_section(ui, "·", t("Слой", "Layer"), None);
-        let has_window_bg = self.skin().layers.iter().any(|l| l.zone == "window" && l.fit != Fit::Free && !l.hidden);
         let mut act = None;
-        let mut new_zone = None;
+        let mut done = false;
+        section(ui, t("Выбранная картинка", "Selected picture"), |ui| done = icon_link(ui, Icon::Check, t("Готово", "Done")).clicked());
+        let has_window_bg = self.skin().layers.iter().any(|l| l.zone == "window" && l.fit != Fit::Free && !l.hidden);
+        let mut more = self.layer_more;
+        let full = ui.available_width();
+        let half = vec2((full - 8.0) * 0.5, 30.0);
         let skin = self.skin_mut();
         let l = &mut skin.layers[i];
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(t("Зона", "Zone")).size(12.5).color(pal().weak));
-            if zone_combo(ui, "layer_zone", &mut l.zone) {
-                new_zone = Some(l.zone.clone());
+        zone_combo(ui, "layer_zone", &mut l.zone);
+        const FITS: [Fit; 3] = [Fit::Cover, Fit::Contain, Fit::Free];
+        let names = [
+            (t("Заполнить", "Fill"), t("Картинка закрывает всю панель, лишнее обрезается", "The picture covers the whole panel; what sticks out is cut off")),
+            (t("Целиком", "Whole"), t("Видна вся картинка, по бокам — её размытые края", "The whole picture shows; its blurred edges fill the sides")),
+            (t("Наклейка", "Sticker"), t("Просто картинка: двигай и меняй размер как хочешь", "Just the picture: move and resize it as you like")),
+        ];
+        let now = FITS.iter().position(|f| *f == l.fit).unwrap_or(0);
+        if let Some(n) = segmented(ui, "fit", &names, now, full) {
+            l.fit = FITS[n];
+            if l.fit == Fit::Free {
+                l.zoom = l.zoom.min(0.8);
             }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (fit, name, tip) in [
-                (Fit::Cover, t("Заполнить", "Fill"), t("Картинка закрывает всю панель, лишнее обрезается", "The picture covers the whole panel; what sticks out is cut off")),
-                (Fit::Contain, t("Целиком", "Whole"), t("Видна вся картинка, по бокам — её размытые края", "The whole picture shows; its blurred edges fill the sides")),
-                (Fit::Free, t("Наклейка", "Sticker"), t("Просто картинка: двигай и меняй размер как хочешь", "Just the picture: move and resize it as you like")),
-            ] {
-                let on = l.fit == fit;
-                let btn = egui::Button::new(RichText::new(name).size(12.0).color(if on { Color32::WHITE } else { pal().weak }))
-                    .fill(if on { Color32::from_rgb(38, 38, 48) } else { pal().row })
-                    .stroke(Stroke::new(1.0, if on { pal().accent.gamma_multiply(0.8) } else { pal().line }))
-                    .corner_radius(6.0)
-                    .min_size(vec2(0.0, 24.0));
-                if ui.add(btn).on_hover_text(tip).clicked() && l.fit != fit {
-                    l.fit = fit;
-                    if fit == Fit::Free {
-                        l.zoom = l.zoom.min(0.8);
-                    }
-                    clamp_layer(l);
-                }
-            }
-            if ui.add(hairline_btn("↻ 90°", 24.0)).clicked() {
-                l.rotate = (l.rotate + 1) % 4;
-            }
-            let mir_btn = egui::Button::new(RichText::new("⇋").size(12.5).color(if l.mirror { Color32::WHITE } else { pal().weak }))
-                .fill(if l.mirror { Color32::from_rgb(38, 38, 48) } else { pal().row })
-                .stroke(Stroke::new(1.0, if l.mirror { pal().accent.gamma_multiply(0.8) } else { pal().line }))
-                .corner_radius(6.0)
-                .min_size(vec2(28.0, 24.0));
-            if ui.add(mir_btn).on_hover_text(t("Отразить зеркально", "Mirror horizontally")).clicked() {
-                l.mirror = !l.mirror;
-            }
-        });
-        ui.add_space(6.0);
-
-        let lo_zoom = if l.fit == Fit::Cover { 1.0 } else { 0.05 };
-        if prism_slider(ui, "zoom", t("Размер", "Size"), format!("{:.0} %", l.zoom * 100.0), &mut l.zoom, lo_zoom..=6.0, false) {
             clamp_layer(l);
         }
-        let (lo_a, hi_a) = if l.fit == Fit::Cover { (0.0, 1.0) } else { (-1.0, 2.0) };
-        prism_slider(ui, "ax", t("Сдвиг ↔", "Shift ↔"), format!("{:.0} %", l.anchor[0] * 100.0), &mut l.anchor[0], lo_a..=hi_a, false);
-        prism_slider(ui, "ay", t("Сдвиг ↕", "Shift ↕"), format!("{:.0} %", l.anchor[1] * 100.0), &mut l.anchor[1], lo_a..=hi_a, false);
-        prism_slider(ui, "blur", t("Размытие", "Blur"), format!("{:.0} px", l.blur), &mut l.blur, 0.0..=60.0, false);
-        let br_lbl = if l.ink { t("Линии", "Lines") } else { t("Яркость", "Brightness") };
-        prism_slider(ui, "br", br_lbl, format!("{:.0} %", l.brightness * 100.0), &mut l.brightness, 0.0..=1.5, false);
-        prism_slider(ui, "op", t("Видимость", "Opacity"), format!("{:.0} %", l.opacity * 100.0), &mut l.opacity, 0.0..=1.0, false);
-        let edges = !(l.fit == Fit::Cover && l.zoom >= 1.0);
-        ui.add_enabled_ui(edges, |ui| {
-            prism_slider(ui, "soft", t("Мягкий край", "Soft edge"), format!("{:.0} %", l.soft * 100.0), &mut l.soft, 0.0..=0.5, false);
-        });
-
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut l.ink, RichText::new(t("Только линии (мел)", "Lines only (chalk)")).size(12.5)).on_hover_text(t(
-                "Для рисунков на светлой бумаге: бумага исчезает, линии становятся этим цветом",
-                "For drawings on light paper: the paper disappears, the lines take this colour",
-            ));
-            if l.ink {
-                ui.color_edit_button_srgb(&mut l.ink_color);
-            }
-        });
-        ui.add_enabled(
-            !l.ink,
-            egui::Checkbox::new(&mut l.screen, RichText::new(t("Чёрный фон → цвет панели", "Black bg → panel colour")).size(12.5)),
-        )
-        .on_hover_text(t(
-            "Для картинок на тёмном фоне: чёрное сливается с панелью Live, видно только светлое",
-            "For pictures on a dark background: black melts into Live's panel, only the light parts show",
+
+        let pct = |v: f32| format!("{:.0} %", v * 100.0);
+        let lo_zoom = if l.fit == Fit::Cover { 1.0 } else { 0.05 };
+        if prism_slider(ui, t("Размер", "Size"), pct(l.zoom), &mut l.zoom, lo_zoom..=6.0, false) {
+            clamp_layer(l);
+        }
+        let bright = if l.ink { t("Яркость линий", "Line brightness") } else { t("Яркость", "Brightness") };
+        prism_slider(ui, bright, pct(l.brightness), &mut l.brightness, 0.0..=1.5, false);
+        prism_slider(ui, t("Непрозрачность", "Opacity"), pct(l.opacity), &mut l.opacity, 0.0..=1.0, false);
+        prism_slider(ui, t("Размытие", "Blur"), format!("{:.0} px", l.blur), &mut l.blur, 0.0..=60.0, false);
+        ui.add_space(4.0);
+        toggle_row(ui, &mut l.ink, t("Только линии, без бумаги", "Lines only, no paper")).on_hover_text(t(
+            "Для рисунков на светлой бумаге: бумага исчезает, линии остаются",
+            "For drawings on light paper: the paper disappears, the lines stay",
         ));
-        let zone = l.zone.clone();
-        if zone != "window" && has_window_bg {
-            let p = skin.panels.entry(zone).or_default();
-            prism_slider(ui, "bd", t("Фон окна", "Backdrop"), format!("{:.0} %", p.backdrop * 100.0), &mut p.backdrop, 0.0..=1.0, false);
+        if l.ink {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(t("Цвет линий", "Line colour")).size(12.5).color(pal().text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.color_edit_button_srgb(&mut l.ink_color));
+            });
+        } else {
+            toggle_row(ui, &mut l.screen, t("Растворить чёрный фон", "Melt the black background")).on_hover_text(t(
+                "Для картинок на тёмном фоне: чёрное сливается с панелью Live, видно только светлое",
+                "For pictures on a dark background: black melts into Live's panel, only the light parts show",
+            ));
         }
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-            if ui.add(hairline_btn(t("Заменить…", "Replace…"), 26.0)).clicked() {
-                act = Some(Act::Replace(i));
-            }
-            if ui
-                .add(hairline_btn(t("Цвета из неё", "Colours from it"), 26.0))
-                .on_hover_text(t("Подобрать цвета интерфейса по этой картинке", "Pick the interface colours from this picture"))
-                .clicked()
-            {
-                act = Some(Act::ColorsFrom(i));
-            }
-            if ui.add(hairline_btn(t("Дублировать", "Duplicate"), 26.0)).on_hover_text("Ctrl+D").clicked() {
-                act = Some(Act::Duplicate(i));
-            }
-            if ui.add(hairline_btn(t("Убрать", "Remove"), 26.0)).on_hover_text("Delete").clicked() {
-                act = Some(Act::Remove(i));
-            }
-        });
-        if let Some(z) = new_zone {
-            self.zone = z;
+
+        let chevron = if more { Icon::ChevronUp } else { Icon::ChevronDown };
+        if icon_link(ui, chevron, t("Точная настройка", "Fine tuning")).clicked() {
+            more = !more;
         }
+        if more {
+            let (lo, hi) = if l.fit == Fit::Cover { (0.0, 1.0) } else { (-1.0, 2.0) };
+            prism_slider(ui, t("Сдвиг вбок", "Shift across"), pct(l.anchor[0]), &mut l.anchor[0], lo..=hi, false);
+            prism_slider(ui, t("Сдвиг вниз", "Shift down"), pct(l.anchor[1]), &mut l.anchor[1], lo..=hi, false);
+            if l.fit != Fit::Cover || l.zoom < 1.0 {
+                prism_slider(ui, t("Мягкий край", "Soft edge"), pct(l.soft), &mut l.soft, 0.0..=0.5, false);
+            }
+            if l.zone != "window" && has_window_bg {
+                let panel = skin.panels.entry(l.zone.clone()).or_default();
+                prism_slider(ui, t("Фон окна", "Window picture"), pct(panel.backdrop), &mut panel.backdrop, 0.0..=1.0, false);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui.add_sized(half, hairline_btn(t("Повернуть", "Rotate"), 30.0)).clicked() {
+                    l.rotate = (l.rotate + 1) % 4;
+                }
+                if ui.add_sized(half, hairline_btn(t("Отразить", "Mirror"), 30.0)).clicked() {
+                    l.mirror = !l.mirror;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui.add_sized(half, hairline_btn(t("Заменить…", "Replace…"), 30.0)).clicked() {
+                    act = Some(Act::Replace(i));
+                }
+                if ui.add_sized(half, hairline_btn(t("Дублировать", "Duplicate"), 30.0)).on_hover_text("Ctrl+D").clicked() {
+                    act = Some(Act::Duplicate(i));
+                }
+            });
+        }
+        let hint = t("В превью: тяни, чтобы двигать, колёсико меняет размер.", "In the preview: drag to move, scroll to resize.");
+        ui.label(RichText::new(hint).size(11.5).color(pal().weak));
+        self.layer_more = more;
         if let Some(a) = act {
             self.apply(a);
+        } else if done {
+            self.sel = None;
         }
     }
 
     fn colors_ui(&mut self, ui: &mut egui::Ui) {
-        swiss_section(ui, "02", t("Цвета интерфейса", "Interface colours"), None);
-        let source = self
-            .sel
-            .and_then(|i| self.skin().layers.get(i))
-            .or_else(|| self.skin().layers.iter().find(|l| !l.hidden && l.zone == "window"))
-            .or_else(|| self.skin().layers.iter().find(|l| !l.hidden && l.zone == "lanes"))
-            .or_else(|| self.skin().layers.iter().find(|l| !l.hidden))
-            .map(|l| l.picture.clone());
-        let mut from_picture = false;
         let mut colors = self.skin().wanted().clone();
         let c = &mut colors;
-
-        // Signature joined 6-block Prism palette bar
-        prism_palette_strip(ui, c);
-        ui.add_space(6.0);
-
-        // Compact accent pickers + extracted picture swatches
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-            ui.label(RichText::new(t("Акценты", "Accents")).size(12.0).color(pal().weak));
-            let tip1 = t("Акцент 1: выделение, кнопки, мигающее", "Accent 1: selection, buttons, blinking");
-            if ui.color_edit_button_srgb(&mut c.accent1).on_hover_text(tip1).changed() {
-                c.manual = true;
-            }
-            let tip2 = t("Акцент 2: клипы, выделение времени", "Accent 2: clips, time selection");
-            if ui.color_edit_button_srgb(&mut c.accent2).on_hover_text(tip2).changed() {
-                c.manual = true;
-            }
-            if !c.palette.is_empty() {
-                ui.add_space(4.0);
-                for (rgb, share) in c.palette.iter().take(6).copied() {
-                    let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                    ui.painter().rect_filled(r, 4.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-                    let stroke = if resp.hovered() {
-                        Stroke::new(1.5, Color32::WHITE)
-                    } else {
-                        Stroke::new(1.0, Color32::from_white_alpha(32))
-                    };
-                    ui.painter().rect_stroke(r, 4.0, stroke, StrokeKind::Inside);
-                    if resp.clicked() {
-                        c.accent1 = rgb;
-                        c.manual = true;
-                    }
-                    if resp.secondary_clicked() {
-                        c.accent2 = rgb;
-                        c.manual = true;
-                    }
-                    let _ = resp.on_hover_text(format!(
-                        "{:.0}% · {}",
-                        share * 100.0,
-                        t("ЛКМ — акцент 1, ПКМ — акцент 2", "Click = accent 1, right-click = accent 2")
-                    ));
-                }
-            }
-        });
-        ui.add_space(6.0);
-
-        // Precision Prism hardware sliders
-        if prism_slider(ui, "hue", t("Оттенок", "Hue"), format!("{:.0}°", c.hue), &mut c.hue, 0.0..=360.0, true) {
-            c.manual = true;
-        }
-        let mut tint_pct = c.tint / 0.06 * 100.0;
-        if prism_slider(ui, "tint", t("Окраска", "Grey tint"), format!("{:.0} %", tint_pct), &mut tint_pct, 0.0..=100.0, false) {
-            c.tint = tint_pct / 100.0 * 0.06;
-            c.manual = true;
-        }
-        if prism_slider(ui, "depth", t("Темнее", "Darker"), format!("{:.0} %", c.depth * 100.0), &mut c.depth, 0.0..=1.0, false) {
-            c.manual = true;
-        }
-        if prism_slider(
-            ui,
-            "sat",
-            t("Цветность", "Saturation"),
-            format!("{:.0} %", c.saturation * 100.0),
-            &mut c.saturation,
-            0.0..=1.0,
-            false,
-        ) {
-            c.manual = true;
-        }
-
-        ui.add_space(8.0);
-        let half_w = ((ui.available_width() - 8.0) * 0.5).max(100.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let match_btn = egui::Button::new(RichText::new(t("По картинке", "Match picture")).size(12.5).color(pal().text))
-                .fill(pal().row)
-                .stroke(Stroke::new(1.0, pal().line))
-                .corner_radius(7.0)
-                .min_size(vec2(half_w, 30.0));
-            if ui.add_enabled(source.is_some(), match_btn).clicked() {
-                from_picture = true;
-            }
-            let live_btn = egui::Button::new(RichText::new(t("Как у Live", "Like Live")).size(12.5).color(pal().text))
-                .fill(pal().row)
-                .stroke(Stroke::new(1.0, pal().line))
-                .corner_radius(7.0)
-                .min_size(vec2(half_w, 30.0));
-            if ui.add(live_btn).on_hover_text(t("Обычные цвета Live", "Live's usual colours")).clicked() {
+        section(ui, t("Цвета Live", "Live's colours"), |ui| {
+            let r = icon_link(ui, Icon::Refresh, t("Сбросить", "Reset")).on_hover_text(t("Обычные цвета Live", "Live's usual colours"));
+            if r.clicked() {
                 *c = Colors { manual: true, ..Colors::default() };
             }
         });
+        let layers = &self.skin().layers;
+        let source = self
+            .sel
+            .and_then(|i| layers.get(i))
+            .or_else(|| ["window", "lanes"].iter().find_map(|z| layers.iter().find(|l| !l.hidden && l.zone == *z)))
+            .or_else(|| layers.iter().find(|l| !l.hidden))
+            .map(|l| l.picture.clone());
+        let w = ui.available_width();
+        let mut from_picture = None;
+        if let Some(path) = source {
+            let tip = t("Возьмёт цвета выбранной картинки, а если не выбрана — главной", "Takes the colours of the selected picture, or else of the main one");
+            if ui.add_sized(vec2(w, 34.0), hairline_btn(t("Подобрать по картинке", "Match the picture"), 34.0)).on_hover_text(tip).clicked() {
+                from_picture = Some(path);
+            }
+            ui.add_space(2.0);
+        }
+
+        let mut manual = false;
+        let palette = c.palette.clone();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let half = (w - 8.0) * 0.5;
+            manual |= colour_well(ui, t("Кнопки", "Buttons"), t("Кнопки, выделение и всё, что мигает", "Buttons, selection and whatever blinks"), &mut c.accent1, &palette, half);
+            manual |= colour_well(ui, t("Клипы", "Clips"), t("Клипы и выделение времени", "Clips and the time selection"), &mut c.accent2, &palette, half);
+        });
+        ui.add_space(4.0);
+        manual |= prism_slider(ui, t("Оттенок", "Hue"), format!("{:.0}°", c.hue), &mut c.hue, 0.0..=360.0, true);
+        let pct = |v: f32| format!("{:.0} %", v * 100.0);
+        let mut tint = c.tint / 0.06;
+        if prism_slider(ui, t("Окраска", "Tint"), pct(tint), &mut tint, 0.0..=1.0, false) {
+            c.tint = tint * 0.06;
+            manual = true;
+        }
+        manual |= prism_slider(ui, t("Затемнение", "Darkness"), pct(c.depth), &mut c.depth, 0.0..=1.0, false);
+        manual |= prism_slider(ui, t("Насыщенность", "Saturation"), pct(c.saturation), &mut c.saturation, 0.0..=1.0, false);
+        c.manual |= manual;
         if colors != *self.skin().wanted() {
             self.set_draft(colors);
         }
-        if let (true, Some(p)) = (from_picture, source) {
-            self.colors_from(&p);
+        if let Some(path) = from_picture {
+            self.colors_from(&path);
         }
-
-        swiss_divider(ui);
-        swiss_section(ui, "03", t("Текст поверх картинок", "Text over pictures"), None);
         let mut rim = self.skin().readable;
-        if prism_slider(ui, "rim", t("Кайма", "Rim"), format!("{:.0} %", rim * 100.0), &mut rim, 0.0..=1.0, false) {
+        if prism_slider(ui, t("Обводка текста", "Text outline"), pct(rim), &mut rim, 0.0..=1.0, false) {
             self.skin_mut().readable = rim;
         }
     }
 
     fn central(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::TRANSPARENT)
-                    .inner_margin(Margin { left: 20, right: 14, top: 10, bottom: 12 }),
-            )
+            .frame(egui::Frame::new().inner_margin(Margin { left: 22, right: 14, top: 14, bottom: 14 }))
             .show(ctx, |ui| {
+                const GAP: f32 = 12.0;
                 let full = ui.available_rect_before_wrap();
                 if let Err(e) = &self.pv {
                     ui.label(RichText::new(format!("{}: {e}", t("Превью не работает", "The preview does not work"))).color(Color32::from_rgb(255, 140, 120)));
                     return;
                 }
                 let Some(fs) = self.frame.as_ref().map(|f| f.snap.size) else { return };
-                let strip_h = 34.0;
-                let shelf_gap = 8.0;
-                let shelf_t = anim::spring_f32(
-                    ctx,
-                    Id::new("editor_shelf_spring"),
-                    if self.shelf_open { 1.0 } else { 0.0 },
-                    Spring::SMOOTH,
-                    self.shot.is_some(),
-                )
-                .clamp(0.0, 1.0);
-                let expanded_max_h = (full.height() * 0.54).clamp(190.0, (full.height() - strip_h - shelf_gap - 235.0).max(190.0));
-                let collapsed_max_h = (full.height() - strip_h - shelf_gap - 38.0).max(180.0);
-                let max_preview_h = collapsed_max_h + (expanded_max_h - collapsed_max_h) * shelf_t;
-                let preview_area = Rect::from_min_max(full.min, pos2(full.max.x, (full.min.y + max_preview_h).min(full.max.y)));
+                let (bar, rest) = full.split_top_bottom_at_y(full.top() + 34.0);
+                let mut bu = ui.new_child(UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
+                self.skin_bar(&mut bu);
+
+                // the preview is as wide as the window lets it, as long as the shelf keeps one row
+                let open = anim::spring_f32(ctx, Id::new("editor_shelf_spring"), if self.shelf_open { 1.0 } else { 0.0 }, Spring::SMOOTH, self.shot.is_some()).clamp(0.0, 1.0);
+                let one_row = SHELF_HEAD + shelf_grid(full.width()).1.y + 22.0;
+                let area = Rect::from_min_max(pos2(full.left(), rest.top() + GAP), pos2(full.right(), full.bottom() - GAP - egui::lerp(SHELF_HEAD..=one_row, open)));
                 let aspect = fs[0] as f32 / fs[1].max(1) as f32;
-                let mut size = preview_area.size();
-                if size.x / size.y > aspect {
-                    size.x = size.y * aspect;
-                } else {
-                    size.y = size.x / aspect;
-                }
-                // Top zone: active skin Live preview anchored cleanly near the top (zero wasted vertical gap!)
-                let top_y = preview_area.min.y + ((preview_area.height() - size.y) * 0.30).max(0.0);
-                let img = Rect::from_min_size(pos2(preview_area.center().x - size.x * 0.5, top_y), size);
+                let w = area.width().min(area.height() * aspect);
+                let size = vec2(w, w / aspect);
+                let slack = (area.height() - size.y) * 0.5 * (1.0 - open);
+                let img = Rect::from_min_size(pos2(area.center().x - size.x * 0.5, area.top() + slack), size);
                 self.render_preview(ctx, size.x * ctx.pixels_per_point());
                 self.stage_ui(ui, img, fs);
 
-                // Slim inline utility bar directly underneath the active preview
-                let strip_top = img.max.y + 8.0;
-                let strip_rect = Rect::from_min_max(
-                    pos2(full.left(), strip_top),
-                    pos2(full.right(), (strip_top + strip_h).min(full.max.y)),
-                );
-                let mut f = ui.new_child(UiBuilder::new().max_rect(strip_rect).layout(Layout::left_to_right(Align::Center)));
-                self.footer(&mut f);
-
-                // Bottom zone: visual scrollable & searchable Skin + Workshop Shelf
-                let shelf_top = strip_rect.max.y + shelf_gap;
-                if full.max.y - shelf_top >= 32.0 {
-                    let shelf_rect = Rect::from_min_max(pos2(full.left(), shelf_top), full.max);
-                    self.editor_skin_shelf(ctx, ui, shelf_rect);
-                }
+                let top = egui::lerp((full.bottom() - SHELF_HEAD)..=(img.bottom() + GAP), open);
+                self.editor_skin_shelf(ctx, ui, Rect::from_min_max(pos2(full.left(), top), full.max));
             });
     }
 
@@ -3613,7 +3303,7 @@ impl Editor {
             egui::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(125) }
                 .as_shape(img, CornerRadius::same(10)),
         );
-        let painter = ui.painter_at(img.expand(12.0));
+        let painter = ui.painter_at(img.expand(6.0));
         if let Some(t) = &self.tex {
             paint_rounded_image(ui, img, t, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), CornerRadius::same(10));
         }
@@ -3729,847 +3419,255 @@ impl Editor {
         }
     }
 
-    fn footer(&mut self, ui: &mut egui::Ui) {
-        let en = lang::english();
-        let status = match &self.frame {
-            Some(f) if f.stand_in => t("Превью на примере окна Live", "Sample Live window preview").to_string(),
-            Some(f) => match f.taken.and_then(|at| at.elapsed().ok()).map(|a| a.as_secs()) {
-                Some(s) if s < 90 => t("Свежий снимок Live", "Fresh Live snapshot").into(),
-                Some(s) if s < 90 * 60 && en => format!("Live snapshot · {}m ago", s / 60),
-                Some(s) if s < 90 * 60 => format!("Снимок Live · {} мин назад", s / 60),
-                Some(s) if en => format!("Live snapshot · {}h ago", s / 3600),
-                Some(s) => format!("Снимок Live · {} ч назад", s / 3600),
-                None => t("Снимок Live", "Live snapshot").into(),
-            },
-            None => String::new(),
-        };
+    /// What is done to the skin as a whole: its name, sharing it, copies.
+    fn skin_bar(&mut self, ui: &mut egui::Ui) {
         let p = pal();
         let bd = self.screen_backdrop(ui.ctx());
-        let dim = p.weak;
-        let mut open_share = false;
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(RichText::new(status).size(11.5).color(dim))
-            .on_hover_text(t(
-                "Щелчок — выбрать картинку · тяни — двигать · уголки — размер · колёсико — крупнее/мельче · \
-                 двойной щелчок по пустой панели — добавить · файлы можно бросать прямо сюда",
-                "Click to select a picture · drag to move · corners to resize · wheel to scale · \
-                 double-click an empty panel to add · drop files right here",
-            ));
-        ui.label(RichText::new("·").size(11.5).color(Color32::from_white_alpha(60)));
-        ui.label(RichText::new(format!("v{}", update::VERSION)).size(11.5).color(dim));
-        ui.hyperlink_to(RichText::new("blueberry").size(11.5), AUTHOR_URL).on_hover_text(AUTHOR_URL);
-        ui.label(RichText::new("·").size(11.5).color(Color32::from_white_alpha(60)));
-        if self.update == Upd::Checking(true) {
-            ui.spinner();
-            ui.label(RichText::new(t("Обновления…", "Checking…")).size(11.5).color(dim));
-        } else if matches!(self.update, Upd::Downloading | Upd::Restarting) {
-            ui.spinner();
-            let label = if self.update == Upd::Downloading {
-                t("Скачиваю…", "Downloading…")
-            } else {
-                t("Перезапуск…", "Restarting…")
-            };
-            ui.label(RichText::new(label).size(11.5).color(pal().accent2));
-        } else if ui.link(RichText::new(t("Обновления", "Updates")).size(11.5)).clicked() {
-            self.check_update(true, &ui.ctx().clone());
-        }
-        let prev_auto = self.cfg.auto_update;
-        ui.checkbox(&mut self.cfg.auto_update, RichText::new(t("Авто", "Auto")).size(11.5).color(dim))
-            .on_hover_text(t(
-                "Автоматически скачивать и устанавливать новые версии Ableton Skin Lab",
-                "Automatically download and install new versions of Ableton Skin Lab",
-            ));
-        if self.cfg.auto_update && !prev_auto {
-            self.auto_update_attempted = false;
-            self.update_error = None;
-            if self.release.is_none() && !update::in_build_dir() {
-                self.check_update(false, &ui.ctx().clone());
-            }
-        }
-        if let Some((msg, at)) = &self.toast {
-            if at.elapsed() < Duration::from_secs(6) {
-                ui.label(RichText::new("·").size(11.5).color(Color32::from_white_alpha(60)));
-                ui.label(RichText::new(msg.as_str()).size(11.5).color(pal().accent2));
-            }
-        }
+        let name = self.skin().name.clone();
+        let mut rename = false;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 7.0;
-            if glass::capsule_button(
-                ui,
-                bd.as_ref(),
-                Some((Icon::Upload, Color32::WHITE)),
-                t("Поделиться", "Share"),
-                12.0,
-                Color32::WHITE,
-                28.0,
-                0.0,
-                true,
-                Glass::clear_button,
-            )
-            .on_hover_text(t("Опубликовать текущий скин в Мастерскую", "Publish your current skin to the Workshop"))
-            .clicked()
-            {
-                open_share = true;
-            }
-            let ai_on = self.ai.server.is_some() || (self.shot.is_some() && self.cfg.ai_api.enabled);
-            let ai_resp = glass::capsule_button(
-                ui,
-                bd.as_ref(),
-                None,
-                if ai_on { "   AI API" } else { "AI API" },
-                12.0,
-                Color32::WHITE,
-                28.0,
-                0.0,
-                true,
-                Glass::clear_button,
-            )
-            .on_hover_text(t(
-                "Сгенерировать локальный API-ключ для нейросети (REST API + MCP)",
-                "Generate a local API key for AI agents (REST API + MCP)",
-            ));
-            if ai_on {
-                let dot_center = pos2(ai_resp.rect.left() + 13.5, ai_resp.rect.center().y);
-                ui.painter().circle_filled(dot_center, 3.2, Color32::from_rgb(52, 199, 89));
-            }
-            if ai_resp.clicked() {
-                self.open_ai_modal();
-            }
-        });
-        if open_share {
-            self.open_share();
-        }
-    }
-
-    /// Bottom frosted Liquid Glass shelf under the live preview: instant visual switching across
-    /// all local skins (`My skins`) AND searchable 1-click browsing of the live `Workshop`!
-    fn editor_skin_shelf(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, shelf_rect: Rect) {
-        let p = pal();
-        let bd = self.screen_backdrop(ctx);
-        let blur_tex = self.screen_blur_tex(ctx);
-        let tag_acc = jewel_accent(p.accent);
-
-        glass::paint_frosted_panel(ui.painter(), blur_tex, shelf_rect, 15, 162, 118);
-
-        let inner = shelf_rect.shrink2(vec2(14.0, if self.shelf_open { 10.0 } else { 4.0 }));
-        let mut su = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::LEFT)));
-        su.spacing_mut().item_spacing.y = 10.0;
-
-        let local_n = self.cfg.skins.len();
-        let ws_pool_len = if !self.ws.catalogue.is_empty() {
-            self.ws.catalogue.len()
-        } else {
-            self.ws.approved_count.unwrap_or(self.ws.items.len() as u64) as usize
-        };
-
-        let mut open_full_ws = false;
-        let mut do_new_skin = false;
-        let mut do_refresh_ws = false;
-
-        // 1. Shelf Header: `[ My skins · N | Workshop · M ]` + `[ 🔍 Search ]` + Sort/Actions + Collapse
-        su.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-
-            let mine_lbl = format!("{} · {local_n}", t("Мои скины", "My skins"));
-            let ws_lbl = if ws_pool_len > 0 {
-                format!("{} · {ws_pool_len}", t("Мастерская", "Workshop"))
-            } else {
-                t("Мастерская", "Workshop").to_string()
-            };
-            let shelf_tabs = [
-                NavTab { label: &mine_lbl, icon: None, active_tint: None, hover_tip: None },
-                NavTab { label: &ws_lbl, icon: None, active_tint: None, hover_tip: None },
-            ];
-            let active_shelf_idx = usize::from(self.shelf_tab == ShelfTab::Workshop);
-            if let Some(clicked_i) = glass::sliding_navbar(
-                ui,
-                Id::new("editor_shelf_tabs"),
-                bd.as_ref(),
-                &shelf_tabs,
-                active_shelf_idx,
-                32.0,
-                12.5,
-                self.shot.is_some(),
-            ) {
-                self.shelf_open = true;
-                if clicked_i == 0 {
-                    self.shelf_tab = ShelfTab::Mine;
-                } else {
-                    self.shelf_tab = ShelfTab::Workshop;
-                    if !self.ws.loaded_once && !self.ws.loading {
-                        do_refresh_ws = true;
-                    }
+            let tip = t("Копия, файл, удаление", "Copy, file, delete");
+            let dots = round_button(ui, bd.as_ref(), Icon::Dots, tip, true, Glass::clear_button);
+            drop_menu(ui, Id::new("skin_menu"), &dots, egui::Align2::RIGHT_TOP, 210.0, false, |ui| {
+                rename = menu_row(ui, Some(Icon::Edit), t("Переименовать", "Rename")).clicked();
+                if menu_row(ui, Some(Icon::Plus), t("Сделать копию", "Make a copy")).clicked() {
+                    self.copy_skin();
                 }
-            }
-
-            if self.shelf_open {
-                // Instant Search box right inside the shelf header
-                let search_w = (inner.width() * 0.24).clamp(170.0, 290.0);
-                let (sr, _) = ui.allocate_exact_size(vec2(search_w, 30.0), Sense::hover());
-                ui.painter().rect_filled(sr, 15.0, Color32::from_rgba_unmultiplied(6, 6, 11, 165));
-                ui.painter().rect_stroke(sr, 15.0, Stroke::new(1.0, Color32::from_white_alpha(34)), StrokeKind::Inside);
-                let ir = Rect::from_center_size(pos2(sr.left() + 14.0, sr.center().y), vec2(12.5, 12.5));
-                glass::paint_icon(ui.ctx(), ui.painter(), ir, Icon::Search, Color32::from_white_alpha(160));
-                let inner_s = Rect::from_min_max(pos2(sr.left() + 27.0, sr.top() + 3.0), pos2(sr.right() - 8.0, sr.bottom() - 3.0));
-                let mut s_ui = ui.new_child(UiBuilder::new().max_rect(inner_s).layout(Layout::left_to_right(Align::Center)));
-                let clear_w = if self.shelf_query.is_empty() { 0.0 } else { 18.0 };
-                s_ui.add(
-                    egui::TextEdit::singleline(&mut self.shelf_query)
-                        .frame(false)
-                        .font(FontId::proportional(12.5))
-                        .hint_text(t("Поиск скинов…", "Search skins…"))
-                        .desired_width((inner_s.width() - clear_w).max(50.0)),
-                );
-                if !self.shelf_query.is_empty() {
-                    let (cr, cresp) = s_ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
-                    if cresp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    glass::paint_icon(
-                        s_ui.ctx(),
-                        s_ui.painter(),
-                        cr.shrink(2.5),
-                        Icon::Close,
-                        if cresp.hovered() { Color32::WHITE } else { p.weak },
-                    );
-                    if cresp.clicked() {
-                        self.shelf_query.clear();
-                    }
+                if menu_row(ui, Some(Icon::Download), t("Сохранить в файл", "Save to a file")).clicked() {
+                    self.export_current_skin();
                 }
-
-                // Compact spring-gliding sort pills in Workshop tab
-                if self.shelf_tab == ShelfTab::Workshop {
-                    if let Some(sort) = sort_dock(ui, "editor_shelf_sort", bd.as_ref(), self.shelf_sort, 30.0, 11.5, self.shot.is_some()) {
-                        self.shelf_sort = sort;
-                    }
+                if self.cfg.skins.len() > 1 && menu_row(ui, Some(Icon::Trash), t("Удалить", "Delete")).clicked() {
+                    self.dialog = Some(Dialog::Delete(self.cfg.active));
                 }
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 7.0;
-                let chev = if self.shelf_open { Icon::ChevronDown } else { Icon::ChevronRight };
-                if glass::capsule_button(
-                    ui,
-                    bd.as_ref(),
-                    Some((chev, Color32::from_white_alpha(220))),
-                    "",
-                    12.0,
-                    Color32::WHITE,
-                    28.0,
-                    28.0,
-                    true,
-                    Glass::clear_button,
-                )
-                .on_hover_text(if self.shelf_open {
-                    t("Свернуть панель скинов (развернуть превью)", "Collapse skins shelf (expand preview)")
-                } else {
-                    t("Развернуть панель скинов", "Expand skins shelf")
-                })
+            });
+            let icon = Some((Icon::Upload, Color32::WHITE));
+            if glass::capsule_button(ui, bd.as_ref(), icon, t("Поделиться", "Share"), 13.0, Color32::WHITE, 36.0, 0.0, true, Glass::clear_button)
+                .on_hover_text(t("Опубликовать этот скин в Мастерской", "Publish this skin in the Workshop"))
                 .clicked()
-                {
-                    self.shelf_open = !self.shelf_open;
-                }
-
-                if self.shelf_tab == ShelfTab::Workshop {
-                    if glass::capsule_button(
-                        ui,
-                        bd.as_ref(),
-                        Some((Icon::Sliders, Color32::WHITE)),
-                        t("Все фильтры", "All filters"),
-                        12.0,
-                        Color32::WHITE,
-                        28.0,
-                        0.0,
-                        true,
-                        |h| Glass::tinted_button(tag_acc, 0.44, h),
-                    )
-                    .on_hover_text(t("Открыть полную Мастерскую с фильтрами", "Open full Workshop with filters"))
-                    .clicked()
-                    {
-                        open_full_ws = true;
-                    }
-                } else if self.shelf_open {
-                    if glass::capsule_button(
-                        ui,
-                        bd.as_ref(),
-                        Some((Icon::Plus, Color32::WHITE)),
-                        t("Новый скин", "New skin"),
-                        12.0,
-                        Color32::WHITE,
-                        28.0,
-                        0.0,
-                        true,
-                        |h| Glass::tinted_button(tag_acc, 0.44, h),
-                    )
-                    .clicked()
-                    {
-                        do_new_skin = true;
-                    }
+            {
+                self.open_share();
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let sample = self.frame.as_ref().is_some_and(|f| f.stand_in);
+                let title = egui::Label::new(RichText::new(&name).size(21.0).strong().color(p.title)).truncate().selectable(false).sense(Sense::click());
+                rename |= ui.add(title).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t("Переименовать", "Rename")).clicked();
+                if sample {
+                    ui.add_space(6.0);
+                    let hint = t("на примере чужого окна: открой Live, и здесь будет твоё", "on a sample window: open Live and yours shows up here");
+                    ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(p.weak)).truncate());
                 }
             });
         });
-
-        if open_full_ws {
-            self.open_workshop(ctx);
-            return;
-        }
-        if do_new_skin {
-            self.dialog = Some(Dialog::New(String::new()));
+        if rename {
+            self.dialog = Some(Dialog::Rename(self.cfg.active, name));
             self.focus_dialog = true;
         }
-        if do_refresh_ws {
-            self.refresh_workshop(ctx);
-        }
+    }
+
+    /// Under the preview: the user's skins, and the Workshop's to pick from without leaving.
+    fn editor_skin_shelf(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, shelf: Rect) {
+        let p = pal();
+        let bd = self.screen_backdrop(ctx);
+        glass::paint_frosted_panel(ui.painter(), self.screen_blur_tex(ctx), shelf, 15, 162, 118);
+        let (head, body) = shelf.split_top_bottom_at_y(shelf.top() + SHELF_HEAD);
+        let mut hu = ui.new_child(UiBuilder::new().max_rect(head.shrink2(vec2(12.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+        self.shelf_header(ctx, &mut hu, bd.as_ref());
         if !self.shelf_open {
             return;
         }
 
-        // 2. Scrollable 144 FPS Viewport-Culled Skin Cards Grid
+        let body = Rect::from_min_max(pos2(body.left() + 12.0, body.top()), pos2(body.right(), body.bottom() - 2.0));
+        let mut su = ui.new_child(UiBuilder::new().max_rect(body).layout(Layout::top_down(Align::LEFT)));
+        let (cols, cell) = shelf_grid(shelf.width());
         let needle = self.shelf_query.trim().to_lowercase();
-        let mut fetch_previews: Vec<(String, String)> = Vec::new();
-        let mut switch_local: Option<usize> = None;
-        let mut rename_local: Option<usize> = None;
-        let mut delete_local: Option<usize> = None;
-        let mut install_ws: Option<WorkshopSkin> = None;
-        let mut zoom_ws: Option<WorkshopSkin> = None;
-        let mut like_ws: Option<String> = None;
-
-        let ws_pool_len_now = if !self.ws.catalogue.is_empty() {
-            self.ws.catalogue.len()
-        } else {
-            self.ws.items.len()
-        };
-        let use_catalogue = !self.ws.catalogue.is_empty();
-
-        egui::ScrollArea::vertical()
-            .id_salt("editor_skin_shelf_scroll")
-            .auto_shrink([false, false])
-            .show(&mut su, |ui| {
-                let avail_w = (ui.available_width() - 4.0).max(240.0);
-                let gap = 10.0;
-                let cols = ((avail_w + gap) / 280.0).floor().clamp(2.0, 5.0) as usize;
-                let card_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).floor().max(180.0);
-                let card_h = (card_w / 2.38).round().clamp(96.0, 154.0);
-                let view_clip = ui.clip_rect();
-                let draw_clip = view_clip.expand(36.0);
-                let prefetch_clip = view_clip.expand(420.0);
-
-                match self.shelf_tab {
-                    ShelfTab::Mine => {
-                        let matching: Vec<usize> = self
-                            .cfg
-                            .skins
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, s)| needle.is_empty() || s.name.to_lowercase().contains(&needle))
-                            .map(|(i, _)| i)
-                            .collect();
-
-                        if matching.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(44.0);
-                                ui.label(RichText::new(t("По запросу ничего не найдено", "No local skins match your search")).color(p.weak));
-                            });
-                            return;
-                        }
-
-                        // Map lowercase skin names to matching Workshop (id, preview_url) for hi-res thumbnails
-                        let ws_name_map: HashMap<String, (String, String)> = {
-                            let pool = if use_catalogue { &self.ws.catalogue } else { &self.ws.items };
-                            pool.iter()
-                                .map(|w| (w.name.to_lowercase(), (w.id.clone(), w.preview_url.clone())))
-                                .collect()
-                        };
-
-                        let rows = matching.len().div_ceil(cols);
-                        let can_delete = self.cfg.skins.len() > 1;
-
-                        for r_idx in 0..rows {
-                            let row_rect = Rect::from_min_size(ui.cursor().min, vec2(avail_w, card_h));
-                            if !row_rect.intersects(draw_clip) {
-                                if row_rect.intersects(prefetch_clip) {
-                                    for c_idx in 0..cols {
-                                        if let Some(&skin_i) = matching.get(r_idx * cols + c_idx) {
-                                            let key_name = self.cfg.skins[skin_i].name.to_lowercase();
-                                            if let Some((wid, wurl)) = ws_name_map.get(&key_name) {
-                                                if !self.ws.previews.contains_key(wid) {
-                                                    fetch_previews.push((wid.clone(), wurl.clone()));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                ui.allocate_space(vec2(avail_w, card_h));
-                                ui.add_space(gap);
-                                continue;
-                            }
-
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for c_idx in 0..cols {
-                                    let Some(&skin_i) = matching.get(r_idx * cols + c_idx) else {
-                                        continue;
-                                    };
-                                    let is_active = skin_i == self.cfg.active;
-                                    let skin_name = self.cfg.skins[skin_i].name.clone();
-                                    let skin_layers_count = self.cfg.skins[skin_i].layers.len();
-                                    let skin_wanted = self.cfg.skins[skin_i].wanted().clone();
-                                    let layer_specs: Vec<(String, String, f32, f32)> = self.cfg.skins[skin_i]
-                                        .layers
-                                        .iter()
-                                        .take(6)
-                                        .map(|l| (l.zone.clone(), l.picture.clone(), l.opacity, l.brightness))
-                                        .collect();
-
-                                    // Active skin shows its live rendered preview 1:1; other local skins reuse matching Workshop
-                                    // previews (matching exact name or stripping leading "01 " numbering) or a crisp live mockup.
-                                    let lookup_ws = |raw: &str| -> Option<&(String, String)> {
-                                        let low = raw.to_lowercase();
-                                        ws_name_map.get(&low).or_else(|| {
-                                            let trimmed = low.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '-' || c == ' ');
-                                            if !trimmed.is_empty() && trimmed != low {
-                                                ws_name_map.get(trimmed)
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                    };
-                                    let matched_ws_tex = if is_active {
-                                        self.tex.clone()
-                                    } else {
-                                        lookup_ws(&skin_name).and_then(|(wid, wurl)| {
-                                            if !self.ws.previews.contains_key(wid) {
-                                                fetch_previews.push((wid.clone(), wurl.clone()));
-                                            }
-                                            self.ws_preview_tex(wid).cloned()
-                                        })
-                                    };
-
-                                    let mut layer_texes: Vec<(String, TextureHandle, f32, f32)> = Vec::new();
-                                    if matched_ws_tex.is_none() {
-                                        for (zone, path, opacity, brightness) in &layer_specs {
-                                            if let Some(tex) = self.thumb(ctx, path) {
-                                                layer_texes.push((zone.clone(), tex, *opacity, *brightness));
-                                            }
-                                        }
-                                    }
-
-                                    let radius = 12u8;
-                                    let (card_rect, card_resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
-                                    let hovered = ui.rect_contains_pointer(card_rect);
-                                    if hovered {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-
-                                    if let Some(tex) = &matched_ws_tex {
-                                        paint_skin_card_preview(ui, card_rect, tex, radius);
-                                    } else {
-                                        paint_mini_ableton_skin(ui, card_rect, radius, &skin_wanted, &layer_texes);
-                                    }
-
-                                    glass::paint_title_scrim(ui.painter(), card_rect, radius, 64.0, 200);
-
-                                    if is_active {
-                                        let badge_r = Rect::from_min_size(card_rect.min + vec2(8.0, 8.0), vec2(68.0, 20.0));
-                                        ui.painter().rect_filled(badge_r, 10.0, tag_acc.gamma_multiply(0.92));
-                                        ui.painter().text(
-                                            badge_r.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            t("АКТИВНЫЙ", "ACTIVE"),
-                                            FontId::proportional(9.5),
-                                            Color32::WHITE,
-                                        );
-                                    }
-
-                                    let mut ctrl_hit = false;
-                                    if hovered {
-                                        let btn_sz = 22.0;
-                                        let mut bx = card_rect.right() - 8.0 - btn_sz;
-                                        let by = card_rect.top() + 8.0;
-                                        if can_delete {
-                                            let dr = Rect::from_min_size(pos2(bx, by), vec2(btn_sz, btn_sz));
-                                            let dresp = ui.interact(dr, ui.id().with(("sh_del", skin_i)), Sense::click());
-                                            let dh = dresp.hovered();
-                                            ui.painter().rect_filled(
-                                                dr,
-                                                11.0,
-                                                if dh {
-                                                    Color32::from_rgba_unmultiplied(215, 48, 72, 225)
-                                                } else {
-                                                    Color32::from_rgba_unmultiplied(12, 12, 18, 195)
-                                                },
-                                            );
-                                            ui.painter().rect_stroke(dr, 11.0, Stroke::new(1.0, Color32::from_white_alpha(52)), StrokeKind::Inside);
-                                            glass::paint_icon(ctx, ui.painter(), dr.shrink(5.5), Icon::Trash, Color32::WHITE);
-                                            if dresp.on_hover_text(t("Удалить скин", "Delete skin")).clicked() {
-                                                delete_local = Some(skin_i);
-                                                ctrl_hit = true;
-                                            }
-                                            bx -= btn_sz + 5.0;
-                                        }
-                                        let er = Rect::from_min_size(pos2(bx, by), vec2(btn_sz, btn_sz));
-                                        let eresp = ui.interact(er, ui.id().with(("sh_ren", skin_i)), Sense::click());
-                                        let eh = eresp.hovered();
-                                        ui.painter().rect_filled(
-                                            er,
-                                            11.0,
-                                            if eh {
-                                                Color32::from_rgba_unmultiplied(64, 66, 86, 225)
-                                            } else {
-                                                Color32::from_rgba_unmultiplied(12, 12, 18, 195)
-                                            },
-                                        );
-                                        ui.painter().rect_stroke(er, 11.0, Stroke::new(1.0, Color32::from_white_alpha(52)), StrokeKind::Inside);
-                                        glass::paint_icon(ctx, ui.painter(), er.shrink(5.5), Icon::Edit, Color32::WHITE);
-                                        if eresp.on_hover_text(t("Переименовать", "Rename")).clicked() {
-                                            rename_local = Some(skin_i);
-                                            ctrl_hit = true;
-                                        }
-                                    }
-
-                                    let swatches: Vec<[u8; 3]> = if !skin_wanted.palette.is_empty() {
-                                        skin_wanted.palette.iter().take(4).map(|(rgb, _)| *rgb).collect()
-                                    } else {
-                                        vec![skin_wanted.accent1, skin_wanted.accent2]
-                                    };
-                                    let text_r = Rect::from_min_max(
-                                        pos2(card_rect.left() + 10.0, card_rect.bottom() - 43.0),
-                                        pos2(card_rect.right() - 10.0, card_rect.bottom() - 7.0),
-                                    );
-                                    let mut tu = ui.new_child(UiBuilder::new().max_rect(text_r).layout(Layout::top_down(Align::LEFT)));
-                                    tu.spacing_mut().item_spacing.y = 2.0;
-                                    tu.add(egui::Label::new(RichText::new(&skin_name).size(13.0).strong().color(Color32::WHITE)).truncate());
-                                    tu.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        let (rr, _) = ui.allocate_exact_size(vec2(30.0, 5.0), Sense::hover());
-                                        paint_color_ribbon(ui.painter(), rr, &swatches);
-                                        let meta = if skin_layers_count == 0 {
-                                            t("только цвета", "colours only").to_string()
-                                        } else if lang::english() {
-                                            format!("{skin_layers_count} art")
-                                        } else {
-                                            format!("{skin_layers_count} арт.")
-                                        };
-                                        ui.label(RichText::new(meta).size(10.5).color(Color32::from_white_alpha(178)));
-                                    });
-
-                                    let h_t = anim::spring_f32(
-                                        ctx,
-                                        Id::new(("sh_local_h", skin_i)),
-                                        if hovered { 1.0 } else { 0.0 },
-                                        Spring::TACTILE,
-                                        self.shot.is_some(),
-                                    )
-                                    .clamp(0.0, 1.0);
-                                    if h_t > 0.01 {
-                                        ui.painter().rect_filled(
-                                            card_rect,
-                                            CornerRadius::same(radius),
-                                            Color32::from_white_alpha((h_t * 10.0).round() as u8),
-                                        );
-                                    }
-                                    let stroke = if is_active {
-                                        Stroke::new(2.0, p.accent)
-                                    } else {
-                                        let col = Color32::from_white_alpha(40).lerp_to_gamma(p.accent.gamma_multiply(0.92), h_t);
-                                        Stroke::new(1.0 + 0.55 * h_t, col)
-                                    };
-                                    ui.painter().rect_stroke(card_rect, radius as f32, stroke, StrokeKind::Inside);
-
-                                    if !ctrl_hit && card_resp.clicked() && !is_active {
-                                        switch_local = Some(skin_i);
-                                    }
-                                }
-                            });
-                            ui.add_space(gap);
-                        }
-                    }
-                    ShelfTab::Workshop => {
-                        if self.ws.loading && ws_pool_len_now == 0 {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(44.0);
-                                ui.spinner();
-                                ui.add_space(6.0);
-                                ui.label(RichText::new(t("Загружаю скины из Мастерской…", "Loading Workshop skins…")).color(p.weak));
-                            });
-                            return;
-                        }
-
-                        let pool: &[WorkshopSkin] = if use_catalogue { &self.ws.catalogue } else { &self.ws.items };
-                        let mut indices: Vec<usize> = pool
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, s)| {
-                                needle.is_empty()
-                                    || s.name.to_lowercase().contains(&needle)
-                                    || s.author.to_lowercase().contains(&needle)
-                                    || s.tags.to_lowercase().contains(&needle)
-                                    || s.description.to_lowercase().contains(&needle)
-                            })
-                            .map(|(i, _)| i)
-                            .collect();
-
-                        indices.sort_by(|&a, &b| self.shelf_sort.order(&pool[a], &pool[b]));
-
-                        if indices.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(44.0);
-                                ui.label(RichText::new(t("В Мастерской по запросу ничего не найдено", "No Workshop skins match your search")).color(p.weak));
-                            });
-                            return;
-                        }
-
-                        let local_name_map: HashMap<String, usize> = self
-                            .cfg
-                            .skins
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| (s.name.to_lowercase(), i))
-                            .collect();
-
-                        let rows = indices.len().div_ceil(cols);
-                        let busy_any = self.ws.installing.is_some();
-
-                        for r_idx in 0..rows {
-                            let row_rect = Rect::from_min_size(ui.cursor().min, vec2(avail_w, card_h));
-                            if !row_rect.intersects(draw_clip) {
-                                if row_rect.intersects(prefetch_clip) {
-                                    for c_idx in 0..cols {
-                                        if let Some(&w_idx) = indices.get(r_idx * cols + c_idx) {
-                                            let item = &pool[w_idx];
-                                            if !self.ws.previews.contains_key(&item.id) {
-                                                fetch_previews.push((item.id.clone(), item.preview_url.clone()));
-                                            }
-                                        }
-                                    }
-                                }
-                                ui.allocate_space(vec2(avail_w, card_h));
-                                ui.add_space(gap);
-                                continue;
-                            }
-
-                            ui.horizontal_top(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for c_idx in 0..cols {
-                                    let Some(&w_idx) = indices.get(r_idx * cols + c_idx) else {
-                                        continue;
-                                    };
-                                    let item = &pool[w_idx];
-                                    if !self.ws.previews.contains_key(&item.id) {
-                                        fetch_previews.push((item.id.clone(), item.preview_url.clone()));
-                                    }
-                                    let radius = 12u8;
-                                    let (card_rect, card_resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
-                                    let hovered = ui.rect_contains_pointer(card_rect);
-                                    if hovered {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-
-                                    let card_bd: Option<glass::Backdrop> = match self.ws_preview_source(&item.id) {
-                                        Some((tex, key, rgb)) => {
-                                            let fitted = paint_skin_card_preview(ui, card_rect, tex, radius);
-                                            Some(glass::Backdrop { key, img: Arc::clone(rgb), bounds: fitted })
-                                        }
-                                        None => {
-                                            ui.painter().rect_filled(card_rect, CornerRadius::same(radius), Color32::from_rgb(9, 9, 13));
-                                            glass::paint_icon(
-                                                ctx,
-                                                ui.painter(),
-                                                Rect::from_center_size(card_rect.center(), vec2(20.0, 20.0)),
-                                                Icon::Sparkle,
-                                                p.weak,
-                                            );
-                                            None
-                                        }
-                                    };
-
-                                    let local_idx = local_name_map.get(&item.name.to_lowercase()).copied();
-                                    let is_active_local = local_idx == Some(self.cfg.active);
-                                    let is_fav = self.is_favorite(&item.id);
-                                    let busy_this = self.ws.installing.as_deref() == Some(item.id.as_str());
-                                    let cta_col = cta_accent_for_skin(item, p.accent);
-
-                                    glass::paint_title_scrim(ui.painter(), card_rect, radius, 64.0, 200);
-
-                                    let mut ctrl_hit = false;
-
-                                    if is_fav || hovered {
-                                        let lr_box = Rect::from_min_max(
-                                            pos2(card_rect.right() - 62.0, card_rect.top() + 7.0),
-                                            pos2(card_rect.right() - 7.0, card_rect.top() + 31.0),
-                                        );
-                                        let mut lru = ui.new_child(UiBuilder::new().max_rect(lr_box).layout(Layout::right_to_left(Align::Center)));
-                                        if glass::capsule_button(
-                                            &mut lru,
-                                            card_bd.as_ref(),
-                                            Some((Icon::Heart { filled: is_fav }, Color32::WHITE)),
-                                            &item.likes.to_string(),
-                                            11.0,
-                                            Color32::WHITE,
-                                            24.0,
-                                            42.0,
-                                            true,
-                                            |h| {
-                                                if is_fav {
-                                                    Glass::tinted_button(HEART_COLOR, 0.50, h)
-                                                } else {
-                                                    Glass::clear_button(h)
-                                                }
-                                            },
-                                        )
-                                        .clicked()
-                                        {
-                                            like_ws = Some(item.id.clone());
-                                            ctrl_hit = true;
-                                        }
-                                    }
-
-                                    let action_w = 92.0_f32.min(card_rect.width() * 0.42);
-                                    let act_box = Rect::from_min_max(
-                                        pos2(card_rect.right() - 8.0 - action_w, card_rect.bottom() - 32.0),
-                                        pos2(card_rect.right() - 8.0, card_rect.bottom() - 7.0),
-                                    );
-                                    let mut au = ui.new_child(UiBuilder::new().max_rect(act_box).layout(Layout::right_to_left(Align::Center)));
-                                    if busy_this {
-                                        au.spinner();
-                                    } else if let Some(l_idx) = local_idx {
-                                        let lbl = if is_active_local { t("Активен", "Active") } else { t("Выбрать", "Use") };
-                                        let col = Color32::from_rgb(54, 185, 112);
-                                        if glass::capsule_button(
-                                            &mut au,
-                                            card_bd.as_ref(),
-                                            Some((Icon::Check, Color32::WHITE)),
-                                            lbl,
-                                            11.0,
-                                            Color32::WHITE,
-                                            25.0,
-                                            0.0,
-                                            !is_active_local,
-                                            |h| Glass::tinted_button(col, 0.48, h),
-                                        )
-                                        .clicked()
-                                        {
-                                            switch_local = Some(l_idx);
-                                            ctrl_hit = true;
-                                        }
-                                    } else if glass::capsule_button(
-                                        &mut au,
-                                        card_bd.as_ref(),
-                                        Some((Icon::Download, Color32::WHITE)),
-                                        t("Взять", "Install"),
-                                        11.0,
-                                        Color32::WHITE,
-                                        25.0,
-                                        0.0,
-                                        !busy_any,
-                                        |h| Glass::tinted_button(cta_col, 0.46, h),
-                                    )
-                                    .on_hover_text(t("Скачать и сразу применить скин", "Download and apply this skin right away"))
-                                    .clicked()
-                                    {
-                                        install_ws = Some(item.clone());
-                                        ctrl_hit = true;
-                                    }
-
-                                    let title_r = Rect::from_min_max(
-                                        pos2(card_rect.left() + 10.0, card_rect.bottom() - 43.0),
-                                        pos2((card_rect.right() - action_w - 14.0).max(card_rect.left() + 80.0), card_rect.bottom() - 7.0),
-                                    );
-                                    let mut lu = ui.new_child(UiBuilder::new().max_rect(title_r).layout(Layout::top_down(Align::LEFT)));
-                                    lu.spacing_mut().item_spacing.y = 1.5;
-                                    lu.add(egui::Label::new(RichText::new(&item.name).size(13.0).strong().color(Color32::WHITE)).truncate());
-                                    lu.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!("{} {}", t("от", "by"), item.author))
-                                                    .font(italic_font(10.5))
-                                                    .color(Color32::from_white_alpha(185)),
-                                            )
-                                            .truncate(),
-                                        );
-                                        if !item.colors.is_empty() {
-                                            let (rr, _) = ui.allocate_exact_size(vec2(24.0, 4.5), Sense::hover());
-                                            paint_color_ribbon(ui.painter(), rr, &item.colors);
-                                        }
-                                    });
-
-                                    let h_t = anim::spring_f32(
-                                        ctx,
-                                        Id::new(("sh_ws_h", &item.id)),
-                                        if hovered { 1.0 } else { 0.0 },
-                                        Spring::TACTILE,
-                                        self.shot.is_some(),
-                                    )
-                                    .clamp(0.0, 1.0);
-                                    if h_t > 0.01 {
-                                        ui.painter().rect_filled(
-                                            card_rect,
-                                            CornerRadius::same(radius),
-                                            Color32::from_white_alpha((h_t * 10.0).round() as u8),
-                                        );
-                                    }
-                                    let stroke = if is_active_local {
-                                        Stroke::new(1.8, p.accent)
-                                    } else {
-                                        let col = Color32::from_white_alpha(40).lerp_to_gamma(p.accent.gamma_multiply(0.92), h_t);
-                                        Stroke::new(1.0 + 0.55 * h_t, col)
-                                    };
-                                    ui.painter().rect_stroke(card_rect, radius as f32, stroke, StrokeKind::Inside);
-
-                                    if !ctrl_hit {
-                                        if card_resp.double_clicked() {
-                                            if let Some(l_idx) = local_idx {
-                                                switch_local = Some(l_idx);
-                                            } else if !busy_any {
-                                                install_ws = Some(item.clone());
-                                            }
-                                        } else if card_resp.clicked() {
-                                            zoom_ws = Some(item.clone());
-                                        }
-                                    }
-                                }
-                            });
-                            ui.add_space(gap);
-                        }
-                    }
+        let mut act = WsActions::default();
+        egui::ScrollArea::vertical().id_salt(("shelf", self.shelf_tab as u8)).auto_shrink([false, false]).show(&mut su, |ui| {
+            let cells = |ui: &mut egui::Ui, n: usize| {
+                let size = vec2(ui.available_width(), n.div_ceil(cols) as f32 * (cell.y + SHELF_GAP));
+                let (area, _) = ui.allocate_exact_size(size, Sense::hover());
+                move |i: usize| Rect::from_min_size(area.min + vec2((i % cols) as f32 * (cell.x + SHELF_GAP), (i / cols) as f32 * (cell.y + SHELF_GAP)), cell)
+            };
+            let message = |ui: &mut egui::Ui, text: &str| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(cell.y * 0.4);
+                    ui.label(RichText::new(text).size(14.0).color(p.weak));
+                });
+            };
+            if self.shelf_tab == ShelfTab::Mine {
+                let found: Vec<usize> = (0..self.cfg.skins.len()).filter(|&i| self.cfg.skins[i].name.to_lowercase().contains(&needle)).collect();
+                if found.is_empty() {
+                    message(ui, t("Такого скина нет", "There is no such skin"));
+                    return;
                 }
-            });
+                let at = cells(ui, found.len());
+                for (n, i) in found.into_iter().enumerate() {
+                    self.paint_my_card(ui, i, at(n));
+                }
+            } else {
+                let pool = if self.ws.catalogue.is_empty() { &self.ws.items } else { &self.ws.catalogue };
+                let mut found: Vec<&WorkshopSkin> =
+                    pool.iter().filter(|s| [&s.name, &s.author, &s.tags, &s.description].iter().any(|text| text.to_lowercase().contains(&needle))).collect();
+                if found.is_empty() {
+                    message(ui, if self.ws.loading { t("Загружаю…", "Loading…") } else { t("В Мастерской такого нет", "The Workshop has no such skin") });
+                    return;
+                }
+                found.sort_by(|a, b| self.shelf_sort.order(a, b));
+                let at = cells(ui, found.len());
+                for (n, item) in found.into_iter().enumerate() {
+                    self.paint_ws_card(ui, item, at(n), None, &mut act);
+                }
+            }
+        });
+        self.ws_act(ctx, act);
+    }
 
-        for (id, url) in fetch_previews {
-            self.ensure_workshop_preview(ctx, &id, &url);
-        }
-        if let Some(idx) = switch_local {
-            if idx < self.cfg.skins.len() {
-                self.cfg.active = idx;
-                self.sel = None;
-                self.drag = None;
+    fn shelf_header(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, bd: Option<&glass::Backdrop>) {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let instant = self.shot.is_some();
+        let count = |name: &str, n: usize| if n > 0 { format!("{name} · {n}") } else { name.to_string() };
+        let mine = count(t("Мои скины", "My skins"), self.cfg.skins.len());
+        let theirs = count(t("Мастерская", "Workshop"), self.ws.catalogue.len().max(self.ws.approved_count.unwrap_or(0) as usize));
+        let tabs = [&mine, &theirs].map(|label| NavTab { label, icon: None, active_tint: None, hover_tip: None });
+        if let Some(i) = glass::sliding_navbar(ui, Id::new("editor_shelf_tabs"), bd, &tabs, usize::from(self.shelf_tab == ShelfTab::Workshop), 34.0, 12.5, instant) {
+            self.shelf_open = true;
+            self.shelf_tab = if i == 0 { ShelfTab::Mine } else { ShelfTab::Workshop };
+            if i == 1 && !self.ws.loaded_once && !self.ws.loading {
+                self.refresh_workshop(ctx);
             }
         }
-        if let Some(idx) = rename_local {
-            if idx < self.cfg.skins.len() {
-                self.cfg.active = idx;
-                self.sel = None;
-                self.dialog = Some(Dialog::Rename(self.cfg.skins[idx].name.clone()));
-                self.focus_dialog = true;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let (icon, tip) = if self.shelf_open {
+                (Icon::ChevronDown, t("Свернуть, чтобы превью стало больше", "Fold to make the preview larger"))
+            } else {
+                (Icon::ChevronUp, t("Развернуть", "Unfold"))
+            };
+            if round_button(ui, bd, icon, tip, true, Glass::clear_button).clicked() {
+                self.shelf_open = !self.shelf_open;
             }
-        }
-        if let Some(idx) = delete_local {
-            if idx < self.cfg.skins.len() && self.cfg.skins.len() > 1 {
-                self.cfg.active = idx;
-                self.sel = None;
-                self.dialog = Some(Dialog::Delete);
+            if self.shelf_tab == ShelfTab::Mine {
+                if round_button(ui, bd, Icon::Folder, t("Открыть скин из файла .skinlab", "Open a skin from a .skinlab file"), true, Glass::clear_button).clicked() {
+                    self.import_skin_dialog();
+                }
+                let tint = jewel_accent(pal().accent);
+                let icon = Some((Icon::Plus, Color32::WHITE));
+                if glass::capsule_button(ui, bd, icon, t("Новый скин", "New skin"), 13.0, Color32::WHITE, 36.0, 0.0, true, |h| Glass::tinted_button(tint, 0.48, h)).clicked() {
+                    self.dialog = Some(Dialog::New(String::new()));
+                    self.focus_dialog = true;
+                }
             }
+            if self.shelf_open {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    // the search takes what the sorting leaves
+                    let sorting = if self.shelf_tab == ShelfTab::Workshop { 330.0 } else { 0.0 };
+                    let w = (ui.available_width() - sorting).clamp(0.0, 260.0);
+                    if w > 90.0 {
+                        search_box(ui, bd, vec2(w, 34.0), &mut self.shelf_query, t("Найти скин…", "Find a skin…"));
+                    }
+                    if self.shelf_tab == ShelfTab::Workshop {
+                        if let Some(sort) = sort_dock(ui, "editor_shelf_sort", bd, self.shelf_sort, 34.0, 12.5, instant) {
+                            self.shelf_sort = sort;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// The skin as Live would show it, small. `None` while it is being drawn.
+    fn skin_card(&mut self, i: usize) -> Option<TextureHandle> {
+        if i == self.cfg.active {
+            return self.tex.clone();
         }
-        if let Some(item) = install_ws {
-            self.install_workshop_skin(ctx, item);
+        let f = self.frame.as_ref()?;
+        let skin = &self.cfg.skins[i];
+        // drawn anew when the skin or Live's panels change, not with every snapshot
+        let key = config::fnv(&serde_json::to_vec(&(skin, f.snap.size, &f.snap.zones)).unwrap_or_default());
+        if let Some(card) = self.cards.get(&key) {
+            return card.clone();
         }
-        if let Some(item) = zoom_ws {
-            self.ws.zoom = Some(item);
+        if self.cards.len() > self.cfg.skins.len() * 2 + 20 {
+            self.cards.clear();
         }
-        if let Some(id) = like_ws {
-            self.toggle_favorite(ctx, &id);
+        self.cards.insert(key, None);
+        self.cards_due += 1;
+        let _ = self.card_jobs.send(CardJob { key, skin: skin.clone(), snap: f.snap.clone(), px: f.px.clone(), from: f.from.clone() });
+        None
+    }
+
+    /// One of the user's own skins: a click puts it on.
+    fn paint_my_card(&mut self, ui: &mut egui::Ui, i: usize, rect: Rect) {
+        if !rect.intersects(ui.clip_rect().expand(rect.height())) {
+            return;
         }
+        const RADIUS: u8 = 14;
+        let p = pal();
+        let active = i == self.cfg.active;
+        let resp = ui.interact(rect, Id::new(("my_card", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let hovered = ui.rect_contains_pointer(rect);
+        match self.skin_card(i) {
+            Some(tex) => paint_rounded_image(ui, rect, &tex, cover_uv(tex.size(), rect), CornerRadius::same(RADIUS)),
+            None => drop(ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), Pal::of(self.cfg.skins[i].wanted()).deep)),
+        }
+        glass::paint_title_scrim(ui.painter(), rect, RADIUS, 74.0, 226);
+
+        let foot = Rect::from_min_max(pos2(rect.left() + 13.0, rect.bottom() - 41.0), rect.max - vec2(11.0, 11.0));
+        let mut fu = ui.new_child(UiBuilder::new().max_rect(foot).layout(Layout::right_to_left(Align::Center)));
+        fu.spacing_mut().item_spacing.x = 6.0;
+        let mut dialog = None;
+        if hovered {
+            let mut button = |icon: Icon, tip: &str| {
+                let icon = Some((icon, Color32::WHITE));
+                glass::capsule_button(&mut fu, None, icon, "", 12.0, Color32::WHITE, 30.0, 30.0, true, |h| Glass::tinted_button(GRAPHITE, 0.62, h)).on_hover_text(tip).clicked()
+            };
+            if self.cfg.skins.len() > 1 && button(Icon::Trash, t("Удалить", "Delete")) {
+                dialog = Some(Dialog::Delete(i));
+            }
+            if button(Icon::Edit, t("Переименовать", "Rename")) {
+                dialog = Some(Dialog::Rename(i, self.cfg.skins[i].name.clone()));
+            }
+        } else if active {
+            let (r, _) = fu.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+            fu.painter().circle_filled(r.center(), 12.0, jewel_accent(p.accent));
+            glass::paint_icon(fu.ctx(), fu.painter(), r.shrink(6.0), Icon::Check, Color32::WHITE);
+        }
+        fu.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let name = RichText::new(&self.cfg.skins[i].name).size(15.0).strong().color(Color32::WHITE);
+            ui.add(egui::Label::new(name).truncate().selectable(false));
+        });
+
+        let (w, rim) = match (active, hovered) {
+            (true, _) => (2.0, p.accent),
+            (_, true) => (1.6, p.accent.gamma_multiply(0.95)),
+            _ => (1.0, Color32::from_white_alpha(44)),
+        };
+        ui.painter().rect_stroke(rect, RADIUS as f32, Stroke::new(w, rim), StrokeKind::Inside);
+        if dialog.is_some() {
+            self.dialog = dialog;
+            self.focus_dialog = true;
+        } else if resp.clicked() && !active {
+            self.cfg.active = i;
+            self.sel = None;
+            self.drag = None;
+        }
+    }
+
+    fn toast_area(&self, ctx: &egui::Context) {
+        let Some((msg, _)) = self.toast.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(6)) else { return };
+        let p = pal();
+        egui::Area::new(Id::new("toast"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -22.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.window)
+                    .stroke(Stroke::new(1.0, Color32::from_white_alpha(60)))
+                    .corner_radius(12.0)
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| ui.label(RichText::new(msg.as_str()).size(13.5).color(p.title)));
+            });
     }
 
     fn update_dialog(&mut self, ctx: &egui::Context) {
@@ -4620,21 +3718,25 @@ impl Editor {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        let current = self.skin().name.clone();
         let Some(dialog) = &mut self.dialog else { return };
+        let current = match dialog {
+            Dialog::Rename(i, _) | Dialog::Delete(i) => self.cfg.skins[*i].name.clone(),
+            Dialog::New(_) => String::new(),
+        };
         let focus = std::mem::take(&mut self.focus_dialog);
         let (mut ok, mut cancel) = (false, false);
-        let modal = egui::Modal::new(Id::new("dialog")).show(ctx, |ui| {
+        let frame = egui::Frame::popup(&ctx.style()).corner_radius(14.0).inner_margin(Margin::same(20));
+        let modal = egui::Modal::new(Id::new("dialog")).frame(frame).show(ctx, |ui| {
             ui.set_width(380.0);
             let (title, button) = match dialog {
                 Dialog::New(_) => (t("Новый скин", "New skin"), t("Создать", "Create")),
-                Dialog::Rename(_) => (t("Переименовать скин", "Rename skin"), t("Готово", "Done")),
-                Dialog::Delete => (t("Удалить скин?", "Delete the skin?"), t("Удалить", "Delete")),
+                Dialog::Rename(..) => (t("Переименовать скин", "Rename skin"), t("Готово", "Done")),
+                Dialog::Delete(_) => (t("Удалить скин?", "Delete the skin?"), t("Удалить", "Delete")),
             };
             ui.heading(title);
             ui.add_space(6.0);
             match dialog {
-                Dialog::New(name) | Dialog::Rename(name) => {
+                Dialog::New(name) | Dialog::Rename(_, name) => {
                     let r = ui.add(egui::TextEdit::singleline(name).hint_text(t("Название скина", "Skin name")).desired_width(f32::INFINITY));
                     if focus {
                         r.request_focus();
@@ -4643,7 +3745,7 @@ impl Editor {
                         ok = true;
                     }
                 }
-                Dialog::Delete => {
+                Dialog::Delete(_) => {
                     ui.label(if lang::english() {
                         format!("“{current}” goes away with its picture layout. The pictures themselves stay on disk.")
                     } else {
@@ -4675,19 +3777,18 @@ impl Editor {
                     self.cfg.active = self.cfg.skins.len() - 1;
                     self.sel = None;
                 }
-                Some(Dialog::Rename(name)) => {
+                Some(Dialog::Rename(i, name)) => {
                     let name = name.trim().to_string();
                     if !name.is_empty() && name != current {
                         let name = self.unique_name(&name);
-                        self.skin_mut().name = name;
+                        self.cfg.skins[i].name = name;
                     }
                 }
-                Some(Dialog::Delete) => {
-                    if self.cfg.skins.len() > 1 {
-                        self.cfg.skins.remove(self.cfg.active);
-                        self.cfg.active = self.cfg.active.min(self.cfg.skins.len() - 1);
+                Some(Dialog::Delete(i)) => {
+                    if i == self.cfg.active {
                         self.sel = None;
                     }
+                    self.cfg.remove_skin(i);
                 }
                 None => {}
             }
@@ -4716,39 +3817,14 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
-                    let (search_rect, _) = ui.allocate_exact_size(vec2(SIDEBAR_W, 36.0), Sense::hover());
-                    glass::paint_surface(ui, bd.as_ref(), search_rect, Glass::navbar());
-                    let search_icon_r = Rect::from_center_size(pos2(search_rect.left() + 16.0, search_rect.center().y), vec2(14.0, 14.0));
-                    glass::paint_icon(ui.ctx(), ui.painter(), search_icon_r, Icon::Search, Color32::from_white_alpha(180));
-                    let inner_search = Rect::from_min_max(
-                        pos2(search_rect.left() + 30.0, search_rect.top() + 5.0),
-                        pos2(search_rect.right() - 10.0, search_rect.bottom() - 5.0),
-                    );
-                    let mut su = ui.new_child(UiBuilder::new().max_rect(inner_search).layout(Layout::left_to_right(Align::Center)));
-                    let clear_space = if self.ws.query.is_empty() { 0.0 } else { 20.0 };
-                    let edit = su.add(
-                        egui::TextEdit::singleline(&mut self.ws.query)
-                            .frame(false)
-                            .hint_text(t("Название, автор, тег…", "Name, author, tag…"))
-                            .desired_width((inner_search.width() - clear_space).max(60.0)),
-                    );
+                    let hint = t("Название, автор, тег…", "Name, author, tag…");
+                    let (edit, cleared) = search_box(ui, bd.as_ref(), vec2(SIDEBAR_W, 36.0), &mut self.ws.query, hint);
                     if edit.changed() {
                         self.ws.search_due = Some(Instant::now() + Duration::from_millis(260));
                     }
-                    if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    if cleared || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
                         self.ws.search_due = None;
                         do_refresh = true;
-                    }
-                    if !self.ws.query.is_empty() {
-                        let (cr, cresp) = su.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                        let cresp = cresp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t("Очистить поиск", "Clear search"));
-                        let col = if cresp.hovered() { Color32::WHITE } else { p.weak };
-                        glass::paint_icon(su.ctx(), su.painter(), cr.shrink(3.0), Icon::Close, col);
-                        if cresp.clicked() {
-                            self.ws.query.clear();
-                            self.ws.search_due = None;
-                            do_refresh = true;
-                        }
                     }
 
                     ui.add_space(GAP);
@@ -4763,7 +3839,9 @@ impl Editor {
                         } else {
                             Glass::clear_button(h)
                         }
-                    }) {
+                    })
+                    .clicked()
+                    {
                         self.ws.filter_open = !open;
                     }
                     if let Some(sort) = sort_dock(ui, "ws_sort_dock", bd.as_ref(), self.ws.sort, 36.0, 13.0, self.shot.is_some()) {
@@ -4787,9 +3865,9 @@ impl Editor {
                         )
                         .clicked();
                         let tip = t("Открыть скин из файла .skinlab", "Open a skin from a .skinlab file");
-                        do_import = round_button(ui, bd.as_ref(), Icon::Upload, tip, true, Glass::clear_button);
+                        do_import = round_button(ui, bd.as_ref(), Icon::Folder, tip, true, Glass::clear_button).clicked();
                         let tip = t("Обновить список", "Refresh the list");
-                        do_refresh |= round_button(ui, bd.as_ref(), Icon::Refresh, tip, !self.ws.loading, Glass::clear_button);
+                        do_refresh |= round_button(ui, bd.as_ref(), Icon::Refresh, tip, !self.ws.loading, Glass::clear_button).clicked();
                     });
                 });
 
@@ -4893,26 +3971,6 @@ impl Editor {
                 });
             });
 
-        if let Some((msg, at)) = &self.toast {
-            if at.elapsed() < Duration::from_secs(6) {
-                egui::Area::new(Id::new("ws_toast"))
-                    .order(egui::Order::Foreground)
-                    .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -22.0))
-                    .interactable(false)
-                    .show(ctx, |ui| {
-                        egui::Frame::new()
-                            .fill(p.window)
-                            .stroke(Stroke::new(1.0, Color32::from_white_alpha(60)))
-                            .corner_radius(12.0)
-                            .inner_margin(Margin::symmetric(16, 10))
-                            .show(ui, |ui| ui.label(RichText::new(msg.as_str()).size(13.5).color(p.title)));
-                    });
-            }
-        }
-
-        for (id, url) in std::mem::take(&mut act.fetch_previews) {
-            self.ensure_workshop_preview(ctx, &id, &url);
-        }
         if show_all {
             self.ws.collection = Collection::All;
             do_refresh |= self.ws.reset_filters();
@@ -4930,6 +3988,9 @@ impl Editor {
     }
 
     fn ws_act(&mut self, ctx: &egui::Context, act: WsActions) {
+        for (id, url) in &act.fetch_previews {
+            self.ensure_workshop_preview(ctx, id, url);
+        }
         if let Some(id) = act.toggle_like {
             self.toggle_favorite(ctx, &id);
         }
@@ -5030,7 +4091,7 @@ impl Editor {
 
                 let close_r = Rect::from_min_size(pos2(pic.right() - 46.0, pic.top() + 10.0), vec2(36.0, 36.0));
                 let mut cu = ui.new_child(UiBuilder::new().max_rect(close_r).layout(Layout::left_to_right(Align::Center)));
-                close = round_button(&mut cu, None, Icon::Close, t("Закрыть (Esc)", "Close (Esc)"), true, |hot| Glass::tinted_button(GRAPHITE, 0.62, hot));
+                close = round_button(&mut cu, None, Icon::Close, t("Закрыть (Esc)", "Close (Esc)"), true, |hot| Glass::tinted_button(GRAPHITE, 0.62, hot)).clicked();
             });
 
         if close || modal.should_close() || act.install.is_some() || edit || delete || report || tag_click.is_some() {
@@ -6490,7 +5551,7 @@ impl Editor {
     fn shot_step(&mut self, ctx: &egui::Context) {
         let frames = self.frames;
         let ws_ready = !self.ws.open || (self.ws.loaded_once && !self.ws.loading && self.ws.preview_inflight == 0);
-        let ready = (self.ws.open || self.tex.is_some()) && ws_ready;
+        let ready = (self.ws.open || (self.tex.is_some() && self.cards_due == 0)) && ws_ready;
         let Some(shot) = &mut self.shot else { return };
         ctx.request_repaint();
         let got = ctx.input(|i| {
@@ -6551,6 +5612,7 @@ impl eframe::App for Editor {
         self.poll(ctx);
         self.take_dropped(ctx);
         self.receive_done();
+        self.receive_cards(ctx);
         self.receive_update(ctx);
         self.receive_workshop(ctx);
         self.receive_ai_commands(ctx);
@@ -6566,6 +5628,7 @@ impl eframe::App for Editor {
             self.sync_preview();
             self.central(ctx);
         }
+        self.toast_area(ctx);
         self.dialogs(ctx);
         self.update_dialog(ctx);
         self.workshop_zoom_modal(ctx);

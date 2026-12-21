@@ -243,6 +243,17 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The last one stays. The skin that is on stays on, unless it is the one removed.
+    pub fn remove_skin(&mut self, i: usize) {
+        if self.skins.len() < 2 {
+            return;
+        }
+        self.skins.remove(i);
+        if i < self.active || self.active == self.skins.len() {
+            self.active -= 1;
+        }
+    }
+
     pub fn active_skin(&self) -> Option<&Skin> {
         self.skins.get(self.active).or(self.skins.first())
     }
@@ -640,6 +651,15 @@ mod tests {
     use super::*;
 
     /// A config.json that would not parse was read as "no skins" and saved over: the skins were gone.
+    #[test]
+    fn removing_a_skin_leaves_the_active_one_on() {
+        let mut cfg = Config { skins: ["a", "b", "c"].map(Skin::new).to_vec(), active: 1, ..Config::default() };
+        cfg.remove_skin(0);
+        assert_eq!(cfg.skins[cfg.active].name, "b");
+        cfg.remove_skin(1);
+        assert_eq!(cfg.skins[cfg.active].name, "b");
+    }
+
     #[test]
     fn unreadable_settings_are_kept_aside() {
         let path = std::env::temp_dir().join(format!("skinlab-test-{}.json", std::process::id()));

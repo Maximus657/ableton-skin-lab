@@ -66,6 +66,35 @@ impl Preview {
         let (w, h, px) = self.gpu.preview(&draws, &p, scale).map_err(|e| e.to_string())?;
         image::RgbaImage::from_raw(w, h, px).ok_or_else(|| t("пустой кадр", "empty frame").into())
     }
+
+    /// `skin` over a frame of Live, small. Only every `step`th pixel of the frame is taken:
+    /// the panels keep their exact colour, and that is plenty for a card.
+    pub fn card(&mut self, skin: &Skin, snap: &Snapshot, px: &[u8], from: Option<&Colors>) -> Result<image::RgbaImage, String> {
+        const WIDTH: f32 = 640.0;
+        let step = (snap.size[0] / (WIDTH as u32 * 2)).max(1);
+        let mut skin = Skin { colors: skin.wanted().clone(), draft: None, ..skin.clone() };
+        for l in &mut skin.layers {
+            l.blur /= step as f32;
+        }
+        self.scene.small = true;
+        self.set_skin(&skin);
+        let size = snap.size.map(|v| v / step);
+        let mut small = Vec::with_capacity((size[0] * size[1] * 4) as usize);
+        for y in 0..size[1] {
+            for x in 0..size[0] {
+                let i = ((y * snap.size[0] + x) * step * 4) as usize;
+                small.extend_from_slice(&px[i..i + 4]);
+            }
+        }
+        let zones = snap.zones.iter().map(|(id, r)| (id.clone(), r.map(|v| v / step as i32))).collect();
+        let mut snap = Snapshot { size, zones, ..snap.clone() };
+        if let Some(to) = self.skin_key() {
+            retheme(&mut small, snap.key, from, &skin.colors, to);
+            snap.key = to;
+        }
+        self.set_frame(snap, &small)?;
+        self.render(size[0] as f32 / WIDTH)
+    }
 }
 
 /// The engine's last snapshot of Live, if any. A frame in a theme that is not ours gets its

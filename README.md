@@ -30,11 +30,11 @@
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/v142-editor-en.jpg" alt="Ableton Skin Lab v1.4.2 Editor">
+  <img src="docs/screenshots/v144-editor-en.jpg" alt="Ableton Skin Lab v1.4.4 Editor">
 </p>
 
 <p align="center">
-  <sub><code>v1.4.2</code> — your active skin on top, a searchable “My skins / Workshop” shelf underneath.</sub>
+  <sub><code>v1.4.4</code> — your active skin on top, a searchable “My skins / Workshop” shelf underneath.</sub>
 </p>
 
 ---
@@ -44,8 +44,8 @@
 Drop pictures straight onto Ableton Live's **Browser**, **Arrangement**, **Tracks & Mixer**, **Devices**, **Help panel**, or the **Whole window**. Live stays 100% interactive — artwork renders only where Live draws empty panel backgrounds, keeping clips, grids, automation, knobs, and text razor-sharp on top.
 
 - **Per-panel placement** — fill a panel, fit whole with blurred edges, or place stickers anywhere with mouse drag, corner handles, wheel zoom, blur, brightness, opacity, rotate & mirror.
-- **Line art & dark art** — *Lines only (chalk)* lifts ink drawings off white paper; *Black bg → panel colour* melts dark artwork straight into Live's panels.
-- **Cover-matched colour themes** — extracts a cohesive interface palette (`Hue`, `Grey tint`, `Darker`, `Saturation`, `Accent 1 & 2`) directly from your covers, with a dark text rim so labels stay legible over bright art.
+- **Line art & dark art** — *Lines only, no paper* lifts ink drawings off white paper; *Melt the black background* melts dark artwork straight into Live's panels.
+- **Cover-matched colour themes** — extracts a cohesive interface palette (`Buttons`, `Clips`, `Hue`, `Tint`, `Darkness`, `Saturation`) directly from your covers, with a dark text rim so labels stay legible over bright art.
 - **Dynamic Prism Void UI** — the editor itself wears your artwork: a smooth, cover-reactive **Bayer 4×4 pixel-dithered liquid-light wave** flows behind the preview and frosted inspector, with zero-lag window resizing and near-zero background CPU.
 
 | | |
@@ -82,13 +82,13 @@ Let your AI agent (**Claude Code**, **Cursor**, **Codex**, **Antigravity**, or c
 
 - **Local-only & secure by default** — off until enabled, strictly bound to `127.0.0.1:47831`, protected with a CSPRNG `asl_...` Bearer token + constant-time verification + DNS-rebinding & Origin guards.
 - **REST + Streamable HTTP MCP (`/mcp`)** — 16 tools covering panel geometry (`/v1/info`), skins, picture layers (`path` / `url` / `base64`), colour tuning, live rendered PNG inspection (`/v1/preview.png`), `.skinlab` export/import, and full Workshop browse/share/install/edit/delete.
-- **1-click setup** — copy a ready-to-paste AI prompt or MCP JSON block straight from the **AI API** modal. Applying `.ask` themes to Live always stays under your confirmation.
+- **1-click setup** — copy a ready-to-paste AI prompt or MCP JSON block straight from **Access for AI agents (AI API)** in the settings. Applying `.ask` themes to Live always stays under your confirmation.
 
 ---
 
 ### `04` — Silent Auto-Updates & Lightweight Tray Engine
 
-- **Automatic updates (on by default)** — both the background tray engine and the editor check GitHub Releases every 4 hours, verify file size + PE header + **SHA-256**, atomically swap `AbletonSkinLab.exe`, and cleanly restart without flashing Live's Settings window. Toggle **Auto-update** anytime in the footer or tray menu.
+- **Automatic updates (on by default)** — both the background tray engine and the editor check GitHub Releases every 4 hours, verify file size + PE header + **SHA-256**, atomically swap `AbletonSkinLab.exe`, and cleanly restart without flashing Live's Settings window. Turn it off anytime in the settings (the gear) or the tray menu.
 - **Ultra-low idle overhead** — pauses Windows Graphics Capture and UI Automation polling automatically whenever Ableton Live is minimized, covered, or toggled off.
 - **Full Screen (`F11`) & multi-language Live** — works cleanly across English and localized Ableton Live installations.
 
@@ -100,7 +100,7 @@ Let your AI agent (**Claude Code**, **Cursor**, **Codex**, **Antigravity**, or c
 2. If Windows SmartScreen asks *(unsigned indie binary)*, click **More info → Run anyway**.
 3. Launch Ableton Live, drop your images into Ableton Skin Lab, tune placement & colours, and press **Apply to Live**.
 
-> Pictures appear in Ableton Live immediately. New interface colours wait for **Apply to Live** (Live briefly opens Settings to switch its theme). Close the editor anytime — the tray engine keeps your skin active and starts with Windows if **Autostart** is enabled.
+> Pictures appear in Ableton Live immediately. New interface colours wait for **Apply to Live** (Live briefly opens Settings to switch its theme). Close the editor anytime — the tray engine keeps your skin active and starts with Windows if **Start with Windows** is on in the settings.
 
 ---
 
@@ -147,7 +147,7 @@ Output binary: `app/target/release/AbletonSkinLab.exe`.
 - Tested on Windows 11 with Ableton Live 12 & 13 Beta. On older Windows 10 builds, Windows Graphics Capture may show a thin yellow border around Live while the overlay is active.
 - Config, copied artwork, Workshop cache, and logs live in `%APPDATA%\SkinLab`.
 - Screen recordings of the full monitor show your skin; single-window captures of Live do not.
-- **Uninstall:** switch **Skin on** off (restores Live's original theme), turn **Autostart** off, click **Exit** in the tray menu, then delete `AbletonSkinLab.exe` and `%APPDATA%\SkinLab`.
+- **Uninstall:** switch **Skin in Live** off (restores Live's original theme), turn **Start with Windows** off in the settings, click **Exit** in the tray menu, then delete `AbletonSkinLab.exe` and `%APPDATA%\SkinLab`.
 
 </details>
 
