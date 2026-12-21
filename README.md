@@ -30,11 +30,11 @@
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/v144-editor-en.jpg" alt="Ableton Skin Lab v1.4.4 Editor">
+  <img src="docs/screenshots/v145-editor-en.jpg" alt="Ableton Skin Lab v1.4.5 Editor">
 </p>
 
 <p align="center">
-  <sub><code>v1.4.4</code> — your active skin on top, a searchable “My skins / Workshop” shelf underneath.</sub>
+  <sub><code>v1.4.5</code> — your active skin on top, a searchable “My skins / Workshop” shelf underneath.</sub>
 </p>
 
 ---
@@ -63,7 +63,7 @@ Drop pictures straight onto Ableton Live's **Browser**, **Arrangement**, **Track
 Browse, preview, and install community skins in one click — or publish your own preset directly from the editor.
 
 <p align="center">
-  <img src="docs/screenshots/v143-workshop-en.jpg" alt="Ableton Skin Lab Community Workshop">
+  <img src="docs/screenshots/v145-workshop-en.jpg" alt="Ableton Skin Lab Community Workshop">
 </p>
 
 - **Uncropped full-window previews** — every card shows the entire Ableton layout (Browser through Mixer) with likes and install counters; open one for its description and tags.

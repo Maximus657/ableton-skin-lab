@@ -30,11 +30,11 @@
 </div>
 
 <p align="center">
-  <img src="docs/screenshots/v144-editor-ru.jpg" alt="Редактор Ableton Skin Lab v1.4.4">
+  <img src="docs/screenshots/v145-editor-ru.jpg" alt="Редактор Ableton Skin Lab v1.4.5">
 </p>
 
 <p align="center">
-  <sub><code>v1.4.4</code> — сверху твой текущий скин, снизу полка «Мои скины / Мастерская» с поиском.</sub>
+  <sub><code>v1.4.5</code> — сверху твой текущий скин, снизу полка «Мои скины / Мастерская» с поиском.</sub>
 </p>
 
 ---
@@ -63,7 +63,7 @@
 Смотри, ставь скины от других музыкантов в один клик или делись своим пресетом прямо из редактора.
 
 <p align="center">
-  <img src="docs/screenshots/v143-workshop-ru.jpg" alt="Мастерская скинов Ableton Skin Lab">
+  <img src="docs/screenshots/v145-workshop-ru.jpg" alt="Мастерская скинов Ableton Skin Lab">
 </p>
 
 - **Полные необрезанные превью** — каждая карточка показывает весь скин целиком (от Браузера до Микшера) с лайками и счётчиком установок; описание и теги — по клику.
