@@ -600,75 +600,32 @@ pub fn paint_frosted_panel(
     }
 }
 
-/// Localized bottom-left legibility scrim ONLY behind the card's title/description
-/// — fading seamlessly to `alpha = 0` both upward and rightward (ZERO hard edge, ZERO corner bleed!).
-pub fn paint_title_scrim(painter: &egui::Painter, card_rect: Rect, radius: u8, width: f32, height: f32, max_alpha: u8) {
-    let r = (radius as f32).min(card_rect.height() * 0.5).min(card_rect.width() * 0.5);
-    let x0 = card_rect.left();
-    let x_corner = (x0 + r).min(card_rect.right());
-    let x_mid = (x0 + width * 0.58).clamp(x_corner, card_rect.right());
-    let x1 = (x0 + width).clamp(x_mid, card_rect.right());
-    let y0 = (card_rect.bottom() - height).max(card_rect.top());
-    let y_join = (card_rect.bottom() - r).max(y0);
-    let y_bot = card_rect.bottom();
-    if x1 <= x0 + 4.0 || y_bot <= y0 + 2.0 {
-        return;
-    }
-
-    let c_clear = Color32::from_rgba_unmultiplied(4, 4, 8, 0);
-    let c_dark = Color32::from_rgba_unmultiplied(4, 4, 8, max_alpha);
-    let c_mid = Color32::from_rgba_unmultiplied(4, 4, 8, (max_alpha as f32 * 0.48) as u8);
-
+/// Darkens the bottom `height` points of a card for the text on it, fading out upwards.
+pub fn paint_title_scrim(painter: &egui::Painter, card: Rect, radius: u8, height: f32, max_alpha: u8) {
+    // below `join` the shade is even, so its corners can be rounded like the card's
+    let join = card.bottom() - radius as f32;
+    let top = (card.bottom() - height).max(card.top() + radius as f32);
+    const STEPS: u32 = 8;
     let mut m = egui::Mesh::default();
-    if y_join > y0 {
-        // Upper 4-column bilinear patch (`x0, x_corner, x_mid, x1` x `y0, y_join`)
-        let base = m.vertices.len() as u32;
-        for &x in &[x0, x_corner, x_mid, x1] {
-            m.colored_vertex(pos2(x, y0), c_clear);
-        }
-        for &(x, col) in &[(x0, c_dark), (x_corner, c_dark), (x_mid, c_mid), (x1, c_clear)] {
-            m.colored_vertex(pos2(x, y_join), col);
-        }
-        for col_idx in 0..3u32 {
-            let tl = base + col_idx;
-            let tr = tl + 1;
-            let bl = tl + 4;
-            let br = bl + 1;
-            m.add_triangle(tl, tr, bl);
-            m.add_triangle(tr, br, bl);
+    for i in 0..=STEPS {
+        let k = i as f32 / STEPS as f32;
+        let ease = k * k * (3.0 - 2.0 * k);
+        let y = top + (join - top) * k;
+        let c = Color32::from_rgba_unmultiplied(6, 6, 10, (max_alpha as f32 * ease) as u8);
+        m.colored_vertex(pos2(card.left(), y), c);
+        m.colored_vertex(pos2(card.right(), y), c);
+        if i > 0 {
+            let n = i * 2;
+            m.add_triangle(n - 2, n - 1, n);
+            m.add_triangle(n - 1, n, n + 1);
         }
     }
-
-    if r > 0.5 && y_bot > y_join {
-        // Bottom-left `sw` rounded-corner fan (`x0..x_corner`, `y_join..y_bot`)
-        let center_idx = m.vertices.len() as u32;
-        m.colored_vertex(pos2(x_corner, y_join), c_dark);
-        const STEPS: usize = 8;
-        for s in 0..=STEPS {
-            let a = std::f32::consts::FRAC_PI_2 * (s as f32 / STEPS as f32);
-            let px = x_corner - r * a.cos();
-            let py = y_join + r * a.sin();
-            m.colored_vertex(pos2(px, py), c_dark);
-        }
-        for s in 0..STEPS as u32 {
-            m.add_triangle(center_idx, center_idx + 1 + s, center_idx + 2 + s);
-        }
-
-        // Bottom strip fading smoothly from `x_corner` (`c_dark`) -> `x_mid` (`c_mid`) -> `x1` (`c_clear`)!
-        let b = m.vertices.len() as u32;
-        m.colored_vertex(pos2(x_corner, y_join), c_dark);
-        m.colored_vertex(pos2(x_mid, y_join), c_mid);
-        m.colored_vertex(pos2(x1, y_join), c_clear);
-        m.colored_vertex(pos2(x_corner, y_bot), c_dark);
-        m.colored_vertex(pos2(x_mid, y_bot), c_mid);
-        m.colored_vertex(pos2(x1, y_bot), c_clear);
-        m.add_triangle(b, b + 1, b + 3);
-        m.add_triangle(b + 1, b + 4, b + 3);
-        m.add_triangle(b + 1, b + 2, b + 4);
-        m.add_triangle(b + 2, b + 5, b + 4);
-    }
-
     painter.add(Shape::mesh(m));
+    painter.rect_filled(
+        Rect::from_min_max(pos2(card.left(), join), card.max),
+        CornerRadius { nw: 0, ne: 0, sw: radius, se: radius },
+        Color32::from_rgba_unmultiplied(6, 6, 10, max_alpha),
+    );
 }
 
 /* ------------------------------------------------------------------------------------------------ */
@@ -680,20 +637,17 @@ pub enum Icon {
     Heart { filled: bool },
     Download,
     Upload,
-    Expand,
     Edit,
     Trash,
     Refresh,
     Search,
     Plus,
     Sparkle,
-    Star,
     Check,
     Close,
     Sliders,
     ChevronDown,
     ChevronRight,
-    Minus,
 }
 
 #[inline]
@@ -804,15 +758,6 @@ fn icon_geometry(icon: Icon) -> (PolyList, PolyList) {
                 Vec::new(),
             )
         }
-        Icon::Expand => (
-            vec![
-                vec![[15.0, 3.5], [20.5, 3.5], [20.5, 9.0]],
-                vec![[20.2, 3.8], [13.8, 10.2]],
-                vec![[9.0, 20.5], [3.5, 20.5], [3.5, 15.0]],
-                vec![[3.8, 20.2], [10.2, 13.8]],
-            ],
-            Vec::new(),
-        ),
         Icon::Edit => (
             vec![
                 vec![[17.0, 3.2], [20.8, 7.0], [8.2, 19.6], [3.4, 20.6], [4.4, 15.8], [17.0, 3.2]],
@@ -883,10 +828,6 @@ fn icon_geometry(icon: Icon) -> (PolyList, PolyList) {
             vec![vec![[9.2, 6.2], [15.0, 12.0], [9.2, 17.8]]],
             Vec::new(),
         ),
-        Icon::Minus => (
-            vec![vec![[5.5, 12.0], [18.5, 12.0]]],
-            Vec::new(),
-        ),
         Icon::Sparkle => {
             let mut poly = Vec::new();
             let tips = [[12.0, 2.2], [21.8, 12.0], [12.0, 21.8], [2.2, 12.0]];
@@ -898,16 +839,6 @@ fn icon_geometry(icon: Icon) -> (PolyList, PolyList) {
                 }
                 push_cubic(&mut poly, p0, [12.0 + (p0[0] - 12.0) * 0.25, 12.0 + (p0[1] - 12.0) * 0.25], [12.0 + (p3[0] - 12.0) * 0.25, 12.0 + (p3[1] - 12.0) * 0.25], p3, 8);
             }
-            (Vec::new(), vec![poly])
-        }
-        Icon::Star => {
-            let mut poly = Vec::with_capacity(11);
-            for i in 0..10 {
-                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
-                let r = if i % 2 == 0 { 9.5 } else { 4.3 };
-                poly.push([12.0 + a.cos() * r, 12.0 + a.sin() * r]);
-            }
-            poly.push(poly[0]);
             (Vec::new(), vec![poly])
         }
     }

@@ -31,6 +31,20 @@ pub enum Sort {
     Liked,
 }
 
+impl Sort {
+    /// The order the server lists in, so a list can be reordered without asking it.
+    pub fn order(self, a: &WorkshopSkin, b: &WorkshopSkin) -> std::cmp::Ordering {
+        let new = b.created_at.cmp(&a.created_at);
+        let installs = b.downloads.cmp(&a.downloads);
+        let likes = b.likes.cmp(&a.likes);
+        match self {
+            Sort::New => new,
+            Sort::Popular => installs.then(likes).then(new),
+            Sort::Liked => likes.then(installs).then(new),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct WorkshopSkin {
     pub id: String,
@@ -53,7 +67,6 @@ pub struct WorkshopSkin {
     #[serde(default)]
     pub likes: u64,
     #[serde(default)]
-    #[allow(dead_code)]
     pub created_at: i64,
 }
 

@@ -63,10 +63,11 @@ Drop pictures straight onto Ableton Live's **Browser**, **Arrangement**, **Track
 Browse, preview, and install community skins in one click — or publish your own preset directly from the editor.
 
 <p align="center">
-  <img src="docs/screenshots/v14-workshop-en.jpg" alt="Ableton Skin Lab Community Workshop">
+  <img src="docs/screenshots/v143-workshop-en.jpg" alt="Ableton Skin Lab Community Workshop">
 </p>
 
-- **Uncropped full-window previews** — every card shows the entire Ableton layout (Browser through Mixer) with palette ribbons, tags, likes, and download counters.
+- **Uncropped full-window previews** — every card shows the entire Ableton layout (Browser through Mixer) with likes and install counters; open one for its description and tags.
+- **Easy to narrow down** — sort by newest, most installed, or most liked, filter by colour and tag, and jump to your saved, installed, or published skins.
 - **Verified `.skinlab` packages** — SHA-256 verified downloads, portable local export/import, and author owner-tokens so you can edit or delete your published skins anytime.
 
 ---
