@@ -20,6 +20,8 @@ const SIDE_ALPHA: f32 = 0.86;
 const STAGE_ALPHA: f32 = 0.78;
 
 const FADE_SECS: f32 = 0.28;
+/// How far apart the two hues of the glow may be.
+const GLOW_SPREAD: f64 = 36.0 * std::f64::consts::PI / 180.0;
 const DITHER_W: usize = 320;
 const DITHER_H: usize = 180;
 const BLUR_W: usize = DITHER_W / 4;
@@ -274,11 +276,12 @@ pub fn glow_of(img: &image::RgbaImage) -> Vec<[f32; 3]> {
             let (_, c, h) = bin_lch(b2);
             (c, h)
         }
-        None => {
-            // Single-hue cover: create an atmospheric analogous-warm counter-hue
-            (c1 * 0.85, h1 + 135.0f64.to_radians())
-        }
+        None => (c1 * 0.85, h1 + 135.0f64.to_radians()),
     };
+    // The two lights cross and fade into the dark. Far apart on the wheel they meet in brown
+    // (violet and gold), so the second one only leans towards its hue.
+    let turn = (h2 - h1 + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
+    let h2 = h1 + turn.clamp(-GLOW_SPREAD, GLOW_SPREAD);
 
     let to_f32 = |rgb: [u8; 3]| [rgb[0] as f32, rgb[1] as f32, rgb[2] as f32];
     let deep = theme::lch(0.22, (c1 * 0.75).clamp(0.05, 0.11), h1);
@@ -286,6 +289,11 @@ pub fn glow_of(img: &image::RgbaImage) -> Vec<[f32; 3]> {
     let ice = theme::lch(0.84, (c1 * 0.45).clamp(0.04, 0.095), h1);
     let secondary = theme::lch(0.66, (c2 * 1.15).clamp(0.14, 0.24), h2);
     vec![to_f32(deep), to_f32(primary), to_f32(ice), to_f32(secondary)]
+}
+
+/// The same glow, held back: next to the preview it must not outshine it.
+pub fn calm(cells: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    cells.iter().map(|c| c.map(|v| 9.0 + (v - 9.0) * 0.46)).collect()
 }
 
 /// The window's dynamic Prism backdrop: a sculpted, gently flowing Bayer 4x4 pixel-dithered
@@ -615,6 +623,15 @@ mod tests {
     fn over(panel: Color32, alpha: f32, back: [u8; 3]) -> Color32 {
         let m = |p: u8, b: u8| (p as f32 * alpha + b as f32 * (1.0 - alpha)).round() as u8;
         Color32::from_rgb(m(panel.r(), back[0]), m(panel.g(), back[1]), m(panel.b(), back[2]))
+    }
+
+    /// Violet art with gold details: between the two lights the window turned brown.
+    #[test]
+    fn violet_and_gold_do_not_glow_brown() {
+        let img = image::RgbaImage::from_fn(640, 360, |x, _| image::Rgba(if x < 420 { [120, 60, 190, 255] } else { [200, 160, 40, 255] }));
+        let (_, blur, _) = glow_images(&glow_of(&img), 0.0);
+        let brown = blur.pixels.iter().filter(|c| c.r() > 40 && c.r() > c.b() && c.g() > c.b()).count();
+        assert_eq!(brown, 0, "of {} points", blur.pixels.len());
     }
 
     /// An endless fade would keep the window repainting for nothing.

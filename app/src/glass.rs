@@ -566,16 +566,23 @@ pub fn paint_frosted_panel(
     dark_alpha: u8,
     shadow_alpha: u8,
 ) {
+    painter.add(frosted_panel(blur_tex, rect, radius, dark_alpha, shadow_alpha));
+}
+
+/// The same as a shape, for a window whose size is known only after what is in it.
+pub fn frosted_panel(blur_tex: Option<(TextureId, Rect)>, rect: Rect, radius: u8, dark_alpha: u8, shadow_alpha: u8) -> Shape {
     let cr = CornerRadius::same(radius);
+    let mut shapes: Vec<Shape> = Vec::with_capacity(4);
     if shadow_alpha > 0 {
-        painter.add(
+        shapes.push(
             egui::Shadow {
                 offset: [0, 10],
                 blur: 28,
                 spread: 0,
                 color: Color32::from_black_alpha(shadow_alpha),
             }
-            .as_shape(rect, cr),
+            .as_shape(rect, cr)
+            .into(),
         );
     }
     if let Some((tex, bounds)) = blur_tex {
@@ -585,46 +592,70 @@ pub fn paint_frosted_panel(
             pos2(((rect.left() - bounds.left()) / bw).clamp(0.0, 1.0), ((rect.top() - bounds.top()) / bh).clamp(0.0, 1.0)),
             pos2(((rect.right() - bounds.left()) / bw).clamp(0.0, 1.0), ((rect.bottom() - bounds.top()) / bh).clamp(0.0, 1.0)),
         );
-        painter.add(Shape::Rect(
-            egui::epaint::RectShape::filled(rect, cr, Color32::WHITE).with_texture(tex, uv),
-        ));
+        shapes.push(Shape::Rect(egui::epaint::RectShape::filled(rect, cr, Color32::WHITE).with_texture(tex, uv)));
     }
-    painter.rect_filled(rect, cr, Color32::from_rgba_unmultiplied(10, 10, 15, dark_alpha));
+    shapes.push(Shape::rect_filled(rect, cr, Color32::from_rgba_unmultiplied(10, 10, 15, dark_alpha)));
     if radius > 0 {
-        painter.rect_stroke(rect, cr, Stroke::new(1.0, Color32::from_white_alpha(38)), egui::StrokeKind::Inside);
+        shapes.push(Shape::rect_stroke(rect, cr, Stroke::new(1.0, Color32::from_white_alpha(38)), egui::StrokeKind::Inside));
     } else {
-        painter.line_segment(
+        shapes.push(Shape::line_segment(
             [pos2(rect.left(), rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)],
             Stroke::new(1.0, Color32::from_white_alpha(34)),
-        );
+        ));
     }
+    Shape::Vec(shapes)
 }
 
-/// Darkens the bottom `height` points of a card for the text on it, fading out upwards.
-pub fn paint_title_scrim(painter: &egui::Painter, card: Rect, radius: u8, height: f32, max_alpha: u8) {
-    // below `join` the shade is even, so its corners can be rounded like the card's
+/// The shade that keeps white text readable over any picture.
+pub const TITLE_SHADE: u8 = 190;
+
+/// How dark the shade under white text has to be over this part of the picture: next to nothing
+/// over dark art, up to [`TITLE_SHADE`] over a white one.
+pub fn title_shade(backdrop: &Backdrop, text: Rect) -> u8 {
+    const NX: usize = 12;
+    const NY: usize = 5;
+    let mut luma: Vec<f32> = Vec::with_capacity(NX * NY);
+    for y in 0..NY {
+        for x in 0..NX {
+            let k = vec2((x as f32 + 0.5) / NX as f32, (y as f32 + 0.5) / NY as f32);
+            let [r, g, b] = sample_bilinear(&backdrop.img, backdrop.bounds, text.min + k * text.size());
+            luma.push(0.2126 * r + 0.7152 * g + 0.0722 * b);
+        }
+    }
+    luma.sort_by(f32::total_cmp);
+    // a few bright dots do not make the text unreadable, a bright patch does
+    let bright = luma[NX * NY * 9 / 10];
+    ((1.0 - 66.0 / bright.max(1.0)) * 255.0).clamp(84.0, TITLE_SHADE as f32) as u8
+}
+
+/// Darkens the bottom `text` points of a card evenly for what is written there; the shade fades
+/// out over the next `fade` points, and the picture above stays as it is.
+pub fn paint_title_scrim(painter: &egui::Painter, card: Rect, radius: u8, text: f32, fade: f32, alpha: u8) {
+    // below `join` the corners are rounded like the card's
     let join = card.bottom() - radius as f32;
-    let top = (card.bottom() - height).max(card.top() + radius as f32);
+    let full = (card.bottom() - text).min(join);
+    let top = (full - fade).max(card.top() + radius as f32);
     const STEPS: u32 = 8;
     let mut m = egui::Mesh::default();
-    for i in 0..=STEPS {
-        let k = i as f32 / STEPS as f32;
-        let ease = k * k * (3.0 - 2.0 * k);
-        let y = top + (join - top) * k;
-        let c = Color32::from_rgba_unmultiplied(6, 6, 10, (max_alpha as f32 * ease) as u8);
+    let mut row = |y: f32, k: f32| {
+        let c = Color32::from_rgba_unmultiplied(6, 6, 10, (alpha as f32 * k) as u8);
         m.colored_vertex(pos2(card.left(), y), c);
         m.colored_vertex(pos2(card.right(), y), c);
-        if i > 0 {
-            let n = i * 2;
-            m.add_triangle(n - 2, n - 1, n);
-            m.add_triangle(n - 1, n, n + 1);
-        }
+    };
+    for i in 0..=STEPS {
+        let k = i as f32 / STEPS as f32;
+        row(top + (full - top) * k, k * k * (3.0 - 2.0 * k));
+    }
+    row(join, 1.0);
+    for n in (2..=(STEPS + 1) * 2).step_by(2) {
+        m.add_triangle(n - 2, n - 1, n);
+        m.add_triangle(n - 1, n, n + 1);
     }
     painter.add(Shape::mesh(m));
     painter.rect_filled(
         Rect::from_min_max(pos2(card.left(), join), card.max),
         CornerRadius { nw: 0, ne: 0, sw: radius, se: radius },
-        Color32::from_rgba_unmultiplied(6, 6, 10, max_alpha),
+        Color32::from_rgba_unmultiplied(6, 6, 10, alpha),
     );
 }
 
@@ -1180,6 +1211,22 @@ pub fn sliding_navbar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shade is as light as the picture lets it be: too light, and the small line under a
+    /// skin's name is lost on bright art.
+    #[test]
+    fn a_card_title_reads_over_art_of_any_lightness() {
+        let lin = |v: f32| (v / 255.0).powf(2.2);
+        let card = Rect::from_min_size(Pos2::ZERO, vec2(280.0, 52.0));
+        for v in (0..=255u8).step_by(5) {
+            let img = Arc::new(image::RgbImage::from_pixel(32, 8, image::Rgb([v, v, v])));
+            let k = title_shade(&Backdrop { key: 0, img, bounds: card }, card) as f32 / 255.0;
+            let under = v as f32 * (1.0 - k) + 6.0 * k;
+            let text = 190.0 + under * 65.0 / 255.0;
+            let contrast = (lin(text) + 0.05) / (lin(under) + 0.05);
+            assert!(contrast >= 4.5, "grey {v}: contrast {contrast:.1}");
+        }
+    }
 
     #[test]
     fn lens_cache_key_is_invariant_under_scroll_translation() {
